@@ -12,6 +12,7 @@ from pathlib import Path
 import edge_tts
 import numpy as np
 import ollama
+from aiohttp import WSServerHandshakeError
 from commons.design import (
     AGED_CREAM,
     AGED_CREAM_PANEL,
@@ -98,6 +99,27 @@ def _ordinal_day(day: int) -> str:
     return f"{day}" + {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
 
 
+EDGE_TTS_MAX_ATTEMPTS = 5
+EDGE_TTS_RETRY_BASE_DELAY_SECONDS = 5.0
+HTTP_TOO_MANY_REQUESTS = 429
+
+
+async def save_edge_tts(text: str, output_path: Path, voice: str, rate: str, pitch: str) -> None:
+    """Save edge-tts speech to output_path, retrying with exponential backoff when rate-limited (HTTP 429)."""
+    for attempt in range(1, EDGE_TTS_MAX_ATTEMPTS + 1):
+        try:
+            communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+            await communicate.save(str(output_path))
+        except WSServerHandshakeError as exc:
+            if exc.status != HTTP_TOO_MANY_REQUESTS or attempt == EDGE_TTS_MAX_ATTEMPTS:
+                raise
+            delay = EDGE_TTS_RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1)
+            logger.warning(f"edge-tts rate-limited (429), retrying in {delay:.0f}s ({attempt}/{EDGE_TTS_MAX_ATTEMPTS})")
+            await asyncio.sleep(delay)
+        else:
+            return
+
+
 async def generate_robotic_tts(
     text: str,
     output_path: Path,
@@ -120,8 +142,7 @@ async def generate_robotic_tts(
 
     # Generate base TTS audio using edge-tts
     logger.info(f"Generating TTS with voice: {preset['edge_voice']}")
-    communicate = edge_tts.Communicate(text, preset["edge_voice"], rate=preset["rate"], pitch=preset["pitch"])
-    await communicate.save(str(output_path))
+    await save_edge_tts(text, output_path, preset["edge_voice"], preset["rate"], preset["pitch"])
 
     # Apply robotic effects
     logger.info(f"Applying robotic effects (static: {static_percentage:.1f}%)")
@@ -1362,13 +1383,7 @@ def _generate_playlist_video(  # noqa: C901, PLR0915, PLR0912
     )
 
     async def generate_tts_audio(text: str, output_path: Path) -> None:
-        communicate = edge_tts.Communicate(
-            text,
-            settings.EDGE_TTS_VOICE,
-            rate=settings.EDGE_TTS_RATE,
-            pitch=settings.EDGE_TTS_PITCH,
-        )
-        await communicate.save(str(output_path))
+        await save_edge_tts(text, output_path, settings.EDGE_TTS_VOICE, settings.EDGE_TTS_RATE, settings.EDGE_TTS_PITCH)
 
     audio_files = []
     slide_durations = []
@@ -1404,11 +1419,10 @@ def _generate_playlist_video(  # noqa: C901, PLR0915, PLR0912
             audio_files = [audio_path]
             slide_durations = [slide_duration] * len(slides)
 
-    except Exception:  # noqa: BLE001
-        logger.exception("TTS audio generation failed, using silent audio")
-        use_sectioned_audio = False
-        audio_files = []
-        slide_durations = [slide_duration] * len(slides)
+    except Exception as exc:
+        # Never render a silent narration video: it would be uploaded as-is (#167)
+        msg = "TTS audio generation failed; refusing to render a silent video"
+        raise RuntimeError(msg) from exc
 
     # Create video from slides
     logger.info("Creating video from slides...")
@@ -1659,10 +1673,7 @@ def _generate_playlist_video_shorts(  # noqa: PLR0913, PLR0915, C901, PLR0912
 
     # Generate TTS voice-over audio files
     async def _gen_tts(text: str, path: Path) -> None:
-        communicate = edge_tts.Communicate(
-            text, settings.EDGE_TTS_VOICE, rate=settings.EDGE_TTS_RATE, pitch=settings.EDGE_TTS_PITCH
-        )
-        await communicate.save(str(path))
+        await save_edge_tts(text, path, settings.EDGE_TTS_VOICE, settings.EDGE_TTS_RATE, settings.EDGE_TTS_PITCH)
 
     intro_tts_path: Path | None = None
     if intro_voiceover:
