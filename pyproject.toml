@@ -17,6 +17,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
+    "aiohttp>=3.13.2",
     "audioop-lts>=0.2.2",
     "beautifulsoup4>=4.13.4",
     "cairosvg>=2.9.0",
