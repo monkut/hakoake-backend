@@ -14,7 +14,7 @@ class IntegerEnumWithChoices(int, Enum):
         return tuple(e.value for e in cls)
 
 
-class StringEnumWithChoices(str, Enum):
+class StringEnumWithChoices(str, Enum):  # noqa: UP042 (StrEnum changes str() output)
     @classmethod
     def choices(cls) -> tuple[tuple[str, str], ...]:
         return tuple((str(e.value), str(e.value)) for e in cls)

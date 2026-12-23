@@ -182,7 +182,7 @@ class GarretCrawler(LiveHouseWebsiteCrawler):
         name = " ".join(event_parts).strip()
         # Clean up common noise
         name = re.sub(r"^pre\.\s*", "", name, flags=re.IGNORECASE).strip()
-        return name if name else None
+        return name or None
 
     def find_next_month_link(self, html_content: str) -> str | None:
         """Find next month schedule URL from navigation links."""

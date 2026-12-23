@@ -5,7 +5,6 @@ from botocore.exceptions import ClientError
 from django.conf import settings
 from django.core.management import BaseCommand, CommandParser
 from django.utils.translation import gettext_lazy as _
-
 from malcom.awsclients import S3_CLIENT
 
 COMMANDS_DIR = Path(__file__).parent.resolve()

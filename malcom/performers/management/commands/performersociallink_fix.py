@@ -18,7 +18,7 @@ def extract_platform_id_from_url(url: str, platform: str) -> str | None:
     elif platform == "twitter":
         if match := re.search(r"(?:twitter\.com|x\.com)/([^/?]+)", url):
             return match.group(1)
-    elif platform == "instagram":
+    elif platform == "instagram":  # noqa: SIM102
         if match := re.search(r"instagram\.com/([^/?]+)", url):
             return match.group(1)
     return None

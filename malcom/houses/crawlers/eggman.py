@@ -191,7 +191,7 @@ class EggmanCrawler(LiveHouseWebsiteCrawler):
                     "date": date_str,
                     "open_time": open_time,
                     "start_time": start_time,
-                    "performers": performers if performers else [performance_name],
+                    "performers": performers or [performance_name],
                     "context": context,
                     "performance_name": performance_name,
                 }
