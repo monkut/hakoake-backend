@@ -1073,7 +1073,7 @@ def render_shorts_performer_slide(  # noqa: PLR0913, PLR0915
       - Performer name + romaji subtitle
       - Song section: large centered "♪ {song}" overlay
       - Venue + date metadata
-      - Bottom QR card (artist link only — single QR fits the punchy Shorts pacing)
+      - QR card at the center of the frame (artist link only), caption text below it
       - Corner wordmark
     """
     video_w, video_h = VIDEO_SHORTS
@@ -1112,6 +1112,11 @@ def render_shorts_performer_slide(  # noqa: PLR0913, PLR0915
     text_left = SP_LG + 200
     text_max_w = video_w - text_left - SP_LG
     cursor_y = photo_h + SP_LG
+
+    card_size = 380
+    card_y = (video_h - card_size) // 2
+    if artist_url:
+        cursor_y = card_y + card_size + SP_MD
 
     name_font = display_font(96)
     name_lines = wrap_text(draw, performer.name, name_font, text_max_w)
@@ -1154,9 +1159,7 @@ def render_shorts_performer_slide(  # noqa: PLR0913, PLR0915
             cursor_y += 42
 
     if artist_url:
-        card_size = 380
         card_x = (video_w - card_size) // 2
-        card_y = video_h - card_size - SP_XL
         canvas_rgba = canvas.convert("RGBA")
         panel = Image.new("RGBA", (card_size, card_size), AGED_CREAM_PANEL)
         canvas_rgba.alpha_composite(panel, (card_x, card_y))
@@ -1184,7 +1187,7 @@ def render_shorts_closing_slide(closing_text: str, channel_url: str) -> Image.Im
     """Render the closing slide of a Shorts playlist video.
 
     Layout (1080×1920): centered display-serif message stacked above a cream
-    QR card linking the YouTube channel.
+    QR card linking the YouTube channel at the center of the frame.
     """
     canvas = brand_wash_canvas(VIDEO_SHORTS)
     draw = ImageDraw.Draw(canvas)
@@ -1226,7 +1229,8 @@ def render_shorts_closing_slide(closing_text: str, channel_url: str) -> Image.Im
 
     card_size = 460
     card_x = (video_w - card_size) // 2
-    card_y = video_h - card_size - SP_XL
+    cta_bottom = msg_top + SP_MD + SP_SM + 80
+    card_y = max((video_h - card_size) // 2, cta_bottom + SP_MD)
     canvas_rgba = canvas.convert("RGBA")
     panel = Image.new("RGBA", (card_size, card_size), AGED_CREAM_PANEL)
     canvas_rgba.alpha_composite(panel, (card_x, card_y))

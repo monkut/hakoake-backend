@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import date
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from commons.design import brand_wash_canvas
 from django.test import TestCase
@@ -170,6 +171,40 @@ class TestRenderShortsPerformerSlide(TestCase):
             artist_url=None,
         )
         self.assertEqual(img.size, SHORTS_SIZE)
+
+
+class TestShortsQrPosition(TestCase):
+    """The Shorts UI covers the bottom of the frame, so QR codes sit at its center."""
+
+    MARKER = (255, 0, 255)
+
+    def _marker_qr(self, url: str, size: int) -> Image.Image:  # noqa: ARG002
+        return Image.new("RGB", (size, size), self.MARKER)
+
+    def _assert_qr_centered(self, img: Image.Image) -> None:
+        width, height = img.size
+        points = [(x, y) for y in range(height) for x in range(width) if img.getpixel((x, y)) == self.MARKER]
+        xs, ys = zip(*points, strict=True)
+        self.assertAlmostEqual((min(xs) + max(xs)) / 2, width / 2, delta=2)
+        # The label under the code shifts it slightly above the card center.
+        self.assertAlmostEqual((min(ys) + max(ys)) / 2, height / 2, delta=40)
+
+    def test_performer_qr_is_centered(self) -> None:
+        with patch("houses.functions.build_qr_code", side_effect=self._marker_qr):
+            img = render_shorts_performer_slide(
+                position=1,
+                performer=_stub_performer(),
+                song_title="Crimson Tide",
+                venue_name="下北沢SHELTER",
+                performance_date=date(2026, 4, 15),
+                artist_url="https://example.com/artist",
+            )
+        self._assert_qr_centered(img)
+
+    def test_closing_qr_is_centered(self) -> None:
+        with patch("houses.functions.build_qr_code", side_effect=self._marker_qr):
+            img = render_shorts_closing_slide(closing_text="See you", channel_url="https://example.com/c")
+        self._assert_qr_centered(img)
 
 
 class TestRenderShortsClosingSlide(TestCase):
