@@ -21,7 +21,7 @@ dependencies = [
     "audioop-lts>=0.2.2",
     "beautifulsoup4>=4.13.4",
     "cairosvg>=2.9.0",
-    "django>=5.2,<5.3",
+    "django>=6.1,<6.2",
     "django-distill>=3.2.7",
     "edge-tts>=7.2.3",
     "google-api-python-client>=2.185.0",
@@ -40,7 +40,7 @@ dependencies = [
     "requests>=2.32.4",
     "whitenoise<7.0",
     "yt-dlp>=2026.8.19",
-    "zappa<0.60",
+    "zappa>=0.63.1,<0.64",
 ]
 
 [project.urls]
@@ -109,6 +109,7 @@ ignore = [
     "C401",  # rewrite as a set comprehension
     "COM812",
     "COM819",
+    "CPY001",  # no per-file copyright headers
     "D100",
     "D101",
     "D102",
@@ -137,11 +138,13 @@ ignore = [
     "FBT",
     "FIX002",
     "G004",
+    "ICN001",  # the codebase uses plain `import datetime`
     "INP001",
     "ISC001",
     "ISC002",
     "PERF401",  # Use `list.extend` to create a transformed list
     "PLR0913",
+    "PLR0917",  # positional counterpart of PLR0913
     "PT009",
     "PT011",
     "PT027",

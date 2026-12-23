@@ -105,7 +105,7 @@ class GritAtShibuyaCrawler(LiveHouseWebsiteCrawler):
             cleaned = self._clean_performer_name(raw.strip())
             if cleaned and self._is_valid_performer_name(cleaned):
                 performers.append(cleaned)
-        return performers if performers else ([fallback_title] if fallback_title else [])
+        return performers or ([fallback_title] if fallback_title else [])
 
     def _extract_image_url(self, entry: object) -> str | None:
         img_div = entry.find("div", class_="image-bg")
