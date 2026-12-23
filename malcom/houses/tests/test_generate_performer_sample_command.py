@@ -83,6 +83,7 @@ class TestDownloadPerformerSongAudio(TestCase):
         with (
             patch("houses.functions.Path.exists", return_value=False),
             patch("yt_dlp.YoutubeDL", return_value=mock_ydl),
+            patch("houses.functions.time.sleep"),
         ):
             result = download_performer_song_audio(self.song_with_url)
 

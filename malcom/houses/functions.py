@@ -5,6 +5,7 @@ import logging
 import random
 import re
 import tempfile
+import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -883,6 +884,8 @@ PERFORMER_SAMPLES_DIR = "performer_samples"
 
 STORY_MAX_PERFORMERS = 5
 STORY_MAX_TOTAL_DURATION = 60.0  # Instagram Graph API Story duration limit
+AUDIO_DOWNLOAD_ATTEMPTS = 3
+AUDIO_DOWNLOAD_RETRY_SECONDS = 5
 
 
 def download_performer_song_audio(song: PerformerSong, *, force: bool = False) -> Path | None:
@@ -915,14 +918,15 @@ def download_performer_song_audio(song: PerformerSong, *, force: bool = False) -
         "quiet": True,
         "no_warnings": True,
     }
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([song.youtube_url])
-        if output_path.exists():
-            logger.info(f"Downloaded audio for {song.performer.name}: {output_path}")
-            return output_path
-    except Exception:  # noqa: BLE001
-        logger.exception(f"Failed to download audio for song id={song.id} ({song.youtube_url})")
+    for attempt in range(1, AUDIO_DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([song.youtube_url])
+            return output_path if output_path.exists() else None
+        except Exception:  # noqa: BLE001
+            logger.exception(f"Failed to download audio for song id={song.id} ({song.youtube_url}), attempt={attempt}")
+        if attempt < AUDIO_DOWNLOAD_ATTEMPTS:
+            time.sleep(AUDIO_DOWNLOAD_RETRY_SECONDS * attempt)
     return None
 
 
@@ -1696,6 +1700,15 @@ def _generate_playlist_video_shorts(  # noqa: PLR0913, PLR0915, C901, PLR0912
             logger.exception(f"Failed to generate voice-over TTS for performer index {idx}")
             performer_tts_paths.append(None)
 
+    # Load every song before rendering so a band without music aborts the video.
+    performer_audio: list[AudioFileClip] = []
+    for _slide_path, _duration, song, _voiceover in performer_entries:
+        song_path = download_performer_song_audio(song)
+        if not song_path:
+            msg = f"No audio for {song.performer.name} (song id={song.id}, {song.youtube_url})"
+            raise RuntimeError(msg)
+        performer_audio.append(AudioFileClip(str(song_path)))
+
     # Compose video clips (hard cuts, vertical canvas already baked into the PNGs)
     video_clips = [ImageClip(str(path)).with_duration(duration) for path, duration in slides]
     final_video = concatenate_videoclips(video_clips, method="compose")
@@ -1733,31 +1746,16 @@ def _generate_playlist_video_shorts(  # noqa: PLR0913, PLR0915, C901, PLR0912
         # Performer slides: song at reduced volume + voice-over on top
         performer_offset = SHORTS_INTRO_DURATION
         for idx, (_slide_path, slide_duration, song, _voiceover) in enumerate(performer_entries):
-            song_path = download_performer_song_audio(song) if song else None
-            if song_path and song_path.exists():
-                try:
-                    perf_audio = AudioFileClip(str(song_path))
-                    perf_audio = _loop_to_duration(perf_audio, slide_duration)
-                    perf_audio = perf_audio.with_effects(
-                        [
-                            afx.AudioFadeIn(SHORTS_AUDIO_FADE_DURATION),
-                            afx.AudioFadeOut(SHORTS_AUDIO_FADE_DURATION),
-                        ]
-                    )
-                    perf_audio = perf_audio.with_volume_scaled(0.25)
-                    audio_clips.append(perf_audio.with_start(performer_offset))
-                    logger.info(f"Added audio for {song.performer.name} at t={performer_offset:.1f}s")
-                except Exception:  # noqa: BLE001
-                    logger.exception(f"Failed to load audio for {song.performer.name}, skipping")
-            # Fallback: background music segment for this slide
-            elif background_music_path.exists():
-                try:
-                    bg_seg = AudioFileClip(str(background_music_path))
-                    bg_seg = _loop_to_duration(bg_seg, slide_duration)
-                    bg_seg = bg_seg.with_volume_scaled(0.3).with_start(performer_offset)
-                    audio_clips.append(bg_seg)
-                except Exception:  # noqa: BLE001
-                    logger.exception("Failed to add fallback background segment")
+            perf_audio = _loop_to_duration(performer_audio[idx], slide_duration)
+            perf_audio = perf_audio.with_effects(
+                [
+                    afx.AudioFadeIn(SHORTS_AUDIO_FADE_DURATION),
+                    afx.AudioFadeOut(SHORTS_AUDIO_FADE_DURATION),
+                ]
+            )
+            perf_audio = perf_audio.with_volume_scaled(0.25)
+            audio_clips.append(perf_audio.with_start(performer_offset))
+            logger.info(f"Added audio for {song.performer.name} at t={performer_offset:.1f}s")
 
             # Voice-over for this performer slide
             tts_path = performer_tts_paths[idx] if idx < len(performer_tts_paths) else None

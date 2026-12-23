@@ -26,6 +26,7 @@ from django.db import transaction
 from django.db.models import F, Min, Q
 from django.utils import timezone
 from houses.formatting import build_lineup_lines, build_playlist_description
+from houses.functions import download_performer_song_audio
 from houses.models import MonthlyPlaylist, MonthlyPlaylistEntry
 from performers.models import Performer, PerformerSong
 
@@ -154,6 +155,11 @@ class Command(BaseCommand):
             )
 
             if most_popular_song and most_popular_song.youtube_video_id not in used_video_ids:
+                if not download_performer_song_audio(most_popular_song):
+                    self.stdout.write(
+                        self.style.WARNING(f"  Skipping {performer.name}: audio download failed for song")
+                    )
+                    continue
                 selected_songs.append((performer, most_popular_song))
                 used_video_ids.add(most_popular_song.youtube_video_id)
                 self.stdout.write(
