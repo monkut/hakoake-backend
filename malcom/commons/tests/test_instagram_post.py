@@ -7,10 +7,9 @@ is no longer referenced.
 
 from unittest.mock import MagicMock, patch
 
-from django.test import TestCase, override_settings
+from django.test import TestCase
 
 from commons import instagram_post
-from commons.functions import LITTERBOX_API_URL
 from commons.instagram_post import (
     InstagramContainerError,
     post_carousel,
@@ -109,8 +108,9 @@ class TestPostCarousel(TestCase):
     @patch("commons.instagram_post.wait_for_container_finished", return_value=None)
     @patch("commons.instagram_post.create_carousel_container", return_value="parent-99")
     @patch("commons.instagram_post.create_carousel_item", side_effect=["c1", "c2"])
+    @patch("commons.functions.time.sleep", MagicMock())
     @patch("commons.functions.requests.post")
-    def test_end_to_end_when_primary_image_host_is_down(
+    def test_end_to_end_when_image_host_returns_transient_500(
         self,
         mock_post: MagicMock,
         mock_create_item: MagicMock,
@@ -118,24 +118,18 @@ class TestPostCarousel(TestCase):
         mock_wait: MagicMock,
         mock_publish: MagicMock,
     ) -> None:
-        """AC: the carousel publishes when the primary host fails and a fallback host is available."""
+        """AC of #157: a transient HTTP 500 from the image host does not fail the carousel."""
+        mock_post.side_effect = [
+            MagicMock(status_code=500, text="Internal Server Error"),
+            MagicMock(status_code=200, text="https://litter.catbox.moe/a.jpg"),
+            MagicMock(status_code=200, text="https://litter.catbox.moe/b.jpg"),
+        ]
 
-        def fake_post(url: str, **_kwargs: object) -> MagicMock:
-            if url == LITTERBOX_API_URL:
-                return MagicMock(status_code=500, text="Internal Server Error")
-            return MagicMock(
-                status_code=200, json=lambda: {"success": True, "files": [{"url": "https://d.uguu.se/x.jpg"}]}
-            )
-
-        mock_post.side_effect = fake_post
-
-        with override_settings(IMAGE_HOST_PROVIDERS=("litterbox", "uguu")):
-            post_id = post_carousel("u", "t", [(b"a", "a.jpg"), (b"b", "b.jpg")], "caption")
+        post_id = post_carousel("u", "t", [(b"a", "a.jpg"), (b"b", "b.jpg")], "caption")
 
         self.assertEqual(post_id, "post-12345")
-        self.assertEqual(mock_post.call_count, 4)  # two slides x (litterbox fails, uguu succeeds)
-        self.assertEqual(mock_create_item.call_count, 2)
-        mock_create_item.assert_any_call("u", "t", "https://d.uguu.se/x.jpg")
+        self.assertEqual(mock_post.call_count, 3)
+        mock_create_item.assert_any_call("u", "t", "https://litter.catbox.moe/a.jpg")
         mock_publish.assert_called_once_with("u", "t", "parent-99")
 
     def test_rejects_too_few_images(self) -> None:
