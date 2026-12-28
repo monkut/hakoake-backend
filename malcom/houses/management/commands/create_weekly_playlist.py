@@ -8,7 +8,8 @@ This command:
     - exclude songs shorter than MIN_SONG_SELECTION_DURATION_SECONDS (default: 25 seconds)
     - exclude songs longer than MAX_SONG_SELECTION_DURATION_MINUTES (default: 10 minutes)
     - NO song exclusion based on prior playlist inclusion (unlike monthly - uses pure rotation)
-2. For each performer, selects their most popular song (by youtube_view_count)
+2. For each performer, selects their most popular song (by youtube_view_count) whose video, checked on YouTube, is
+   the performer's, and stores its real title and length
 3. Creates a YouTube playlist with these songs
 4. Creates WeeklyPlaylist and WeeklyPlaylistEntry records
 5. Updates playlist_weight:
@@ -23,14 +24,16 @@ from pathlib import Path
 from commons.functions import parse_week
 from commons.youtube_utils import add_video_to_playlist, create_youtube_playlist, get_video_durations
 from django.conf import settings
-from django.core.management import BaseCommand, CommandParser
+from django.core.management import BaseCommand, CommandError, CommandParser
 from django.db import transaction
 from django.db.models import F, Min, Q
 from django.utils import timezone
+from googleapiclient.errors import HttpError
 from houses.formatting import build_lineup_lines, build_playlist_description
 from houses.functions import download_performer_song_audio
 from houses.models import WeeklyPlaylist, WeeklyPlaylistEntry
 from performers.models import Performer, PerformerSocialLink, PerformerSong
+from performers.video_check import pick_song
 
 logger = logging.getLogger(__name__)
 
@@ -251,18 +254,24 @@ class Command(BaseCommand):
         # Re-verify legacy song durations before filtering. Out-of-range songs
         # cannot be selected anyway, so we skip them to save API quota.
         if not dry_run:
-            self._reverify_legacy_song_durations(
-                eligible_performers,
-                min_duration_seconds,
-                max_duration_seconds,
-                secrets_file,
-            )
+            try:
+                self._reverify_legacy_song_durations(
+                    eligible_performers,
+                    min_duration_seconds,
+                    max_duration_seconds,
+                    secrets_file,
+                )
+            except HttpError as e:
+                raise CommandError(f"Could not check the songs on YouTube: {e}") from e
 
         # Select performers with unique songs (deduplicate by video_id)
         # NOTE: Weekly playlists do NOT exclude songs from previous playlists
         # They rely purely on playlist_weight rotation for fair selection
         selected_songs = []
         used_video_ids = set()
+        check_videos = secrets_file.exists()
+        if not check_videos:
+            self.stdout.write(self.style.WARNING("No secrets file: the songs are not checked on YouTube"))
 
         for performer in eligible_performers:
             if len(selected_songs) >= top_n:
@@ -271,7 +280,7 @@ class Command(BaseCommand):
             # Get most popular song by youtube_view_count
             # Exclude songs shorter than MIN_SONG_SELECTION_DURATION_SECONDS
             # Exclude songs longer than MAX_SONG_SELECTION_DURATION_MINUTES
-            most_popular_song = (
+            candidate_songs = (
                 PerformerSong.objects.filter(
                     performer=performer,
                     youtube_video_id__isnull=False,
@@ -280,8 +289,21 @@ class Command(BaseCommand):
                 )
                 .exclude(youtube_video_id="")
                 .order_by("-youtube_view_count", "title")
-                .first()
             )
+            if check_videos:
+                try:
+                    most_popular_song = pick_song(performer, candidate_songs, secrets_file)
+                except HttpError as e:
+                    raise CommandError(f"Could not check the songs on YouTube: {e}") from e
+                if not most_popular_song:
+                    self.stdout.write(
+                        self.style.WARNING(f"  Skipping {performer.name}: no song with a video of theirs")
+                    )
+                    continue
+                if not dry_run:
+                    most_popular_song.save(update_fields=["title", "youtube_duration_seconds", "updated_datetime"])
+            else:
+                most_popular_song = candidate_songs.first()
 
             if most_popular_song and most_popular_song.youtube_video_id not in used_video_ids:
                 if not download_performer_song_audio(most_popular_song):

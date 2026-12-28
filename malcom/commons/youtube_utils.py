@@ -3,6 +3,7 @@
 import logging
 import pickle
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import google_auth_oauthlib.flow
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]
 VIDEOS_LIST_BATCH_SIZE = 50  # YouTube Data API videos.list max ids per call
+API_RETRIES = 3
 
 _ISO8601_DURATION_RE = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?")
 
@@ -148,34 +150,55 @@ def list_playlist_items(playlist_id: str, client_secrets_file: Path) -> list[dic
     return items
 
 
-def get_video_durations(video_ids: list[str], client_secrets_file: Path) -> dict[str, int]:
-    """Fetch actual durations (in seconds) for the given YouTube video IDs.
+def _list_videos(video_ids: list[str], part: str, client_secrets_file: Path) -> list[dict]:
+    """Return the ``videos.list`` items of the given videos.
 
-    Returns a dict mapping ``video_id`` -> ``duration_seconds``. Videos that
-    are deleted, private, or otherwise unavailable will be omitted from the
-    result. Empty input returns an empty dict.
-
-    Batches IDs into groups of ``VIDEOS_LIST_BATCH_SIZE`` (the YouTube API
-    ``videos.list`` per-call maximum).
+    Deleted, private or otherwise unavailable videos have no item. Raises
+    ``HttpError`` when a call fails, so that a failed call is never mistaken
+    for an unavailable video.
     """
     if not video_ids:
-        return {}
+        return []
 
     youtube = get_authorized_youtube_client(client_secrets_file)
-    durations: dict[str, int] = {}
+    items = []
     for start in range(0, len(video_ids), VIDEOS_LIST_BATCH_SIZE):
         batch = video_ids[start : start + VIDEOS_LIST_BATCH_SIZE]
-        try:
-            response = youtube.videos().list(part="contentDetails", id=",".join(batch)).execute()
-        except googleapiclient.errors.HttpError:
-            logger.exception(f"Failed to fetch durations for batch starting at index {start}")
-            continue
-        for item in response.get("items", []):
-            video_id = item["id"]
-            iso_duration = item.get("contentDetails", {}).get("duration", "")
-            durations[video_id] = parse_iso8601_duration(iso_duration)
-    logger.info(f"Fetched durations for {len(durations)}/{len(video_ids)} videos")
-    return durations
+        response = youtube.videos().list(part=part, id=",".join(batch)).execute(num_retries=API_RETRIES)
+        items.extend(response.get("items", []))
+    logger.info(f"Fetched {part} for {len(items)}/{len(video_ids)} videos")
+    return items
+
+
+def get_video_durations(video_ids: list[str], client_secrets_file: Path) -> dict[str, int]:
+    """Return the actual duration in seconds by video ID, without unavailable videos."""
+    return {
+        item["id"]: parse_iso8601_duration(item.get("contentDetails", {}).get("duration", ""))
+        for item in _list_videos(video_ids, "contentDetails", client_secrets_file)
+    }
+
+
+@dataclass(frozen=True)
+class VideoDetails:
+    """What YouTube says about a video."""
+
+    title: str
+    channel_id: str
+    channel_title: str
+    duration_seconds: int
+
+
+def get_video_details(video_ids: list[str], client_secrets_file: Path) -> dict[str, VideoDetails]:
+    """Return the actual details by video ID, without unavailable videos."""
+    return {
+        item["id"]: VideoDetails(
+            title=item["snippet"]["title"],
+            channel_id=item["snippet"]["channelId"],
+            channel_title=item["snippet"].get("channelTitle", ""),
+            duration_seconds=parse_iso8601_duration(item.get("contentDetails", {}).get("duration", "")),
+        )
+        for item in _list_videos(video_ids, "snippet,contentDetails", client_secrets_file)
+    }
 
 
 def remove_playlist_item(playlist_item_id: str, client_secrets_file: Path) -> bool:

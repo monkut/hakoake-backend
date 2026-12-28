@@ -290,10 +290,13 @@ class PerformerSong(TimestampedModel):
 
     def save(self, *args, **kwargs):  # noqa: ANN002, ANN003
         """Save the song with cleaned title."""
-        # Clean title - strip whitespace and trailing slashes/backslashes
-        if self.title:
-            self.title = self.title.strip().rstrip("/\\")
+        self.title = self.clean_title(self.title)
         super().save(*args, **kwargs)
+
+    @staticmethod
+    def clean_title(title: str) -> str:
+        """Return the title without outer whitespace and trailing slashes or backslashes."""
+        return title.strip().rstrip("/\\") if title else title
 
     def __str__(self) -> str:
         return f"{self.title} by {self.performer.name}"
