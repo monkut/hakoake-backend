@@ -77,10 +77,11 @@ Instagram's `image_url` / `video_url` publishing needs every slide on a public H
 first. `commons.functions.upload_to_public_image_host()` tries the hosts named in
 `settings.IMAGE_HOST_PROVIDERS` in order and raises `ImageHostUploadError` only when all
 fail. HTTP 5xx, connection errors and timeouts are retried per host (3 attempts, 2s/4s backoff);
-HTTP 4xx is not. Default: `litterbox` (litterbox.catbox.moe, 1h TTL), currently the only host.
+HTTP 4xx is not. Default: `litterbox` (litterbox.catbox.moe, 1h TTL), then `catbox` (catbox.moe) as a
+backup. Files on `catbox` stay public for good.
 Override without a code change:
 ```bash
-IMAGE_HOST_PROVIDERS=litterbox   # comma separated; names from IMAGE_HOST_PROVIDERS_AVAILABLE
+IMAGE_HOST_PROVIDERS=litterbox,catbox   # comma separated; names from IMAGE_HOST_PROVIDERS_AVAILABLE
 ```
 Add a provider by writing an `upload_to_<host>(bytes, filename) -> https URL` function that
 raises a subclass of `ImageHostUploadError`, and adding its name to `IMAGE_HOST_PROVIDERS_AVAILABLE`.

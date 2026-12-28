@@ -9,8 +9,10 @@ from django.test import TestCase, override_settings
 from commons.functions import (
     LITTERBOX_TTL,
     UPLOAD_MAX_ATTEMPTS,
+    CatboxUploadError,
     ImageHostUploadError,
     LitterboxUploadError,
+    upload_to_catbox,
     upload_to_litterbox,
     upload_to_public_image_host,
 )
@@ -129,7 +131,27 @@ class TestUploadToLitterbox(TestCase):
         mock_sleep.assert_not_called()
 
 
-@patch("commons.functions.IMAGE_HOST_PROVIDERS_AVAILABLE", ("litterbox", "backup"))
+class TestUploadToCatbox(TestCase):
+    @patch("commons.functions.requests.post")
+    def test_returns_https_url_and_sends_no_expiry(self, mock_post: MagicMock) -> None:
+        mock_post.return_value = MagicMock(status_code=200, text="https://files.catbox.moe/abc123.jpg\n")
+
+        self.assertEqual(upload_to_catbox(b"jpeg-bytes", "cover.jpg"), "https://files.catbox.moe/abc123.jpg")
+
+        args, kwargs = mock_post.call_args
+        self.assertEqual(args[0], "https://catbox.moe/user/api.php")
+        self.assertEqual(kwargs["data"], {"reqtype": "fileupload"})
+        self.assertEqual(kwargs["files"]["fileToUpload"], ("cover.jpg", b"jpeg-bytes", "image/jpeg"))
+
+    @patch("commons.functions.requests.post")
+    def test_raises_its_own_error(self, mock_post: MagicMock) -> None:
+        mock_post.return_value = MagicMock(status_code=412, text="Anon Uploads are temporarily paused due to abuse!")
+
+        with self.assertRaisesMessage(CatboxUploadError, "HTTP 412"):
+            upload_to_catbox(b"jpeg-bytes", "cover.jpg")
+
+
+@patch("commons.functions.IMAGE_HOST_PROVIDERS_AVAILABLE", ("litterbox", "catbox", "backup"))
 class TestUploadToPublicImageHost(TestCase):
     """The chain is exercised with ``backup``, a stand-in second provider."""
 
@@ -200,9 +222,9 @@ class TestUploadToPublicImageHost(TestCase):
         self.assertEqual(url, "https://backup.example/ok.jpg")
         mock_litterbox.assert_not_called()
 
-    def test_default_setting_is_litterbox_only(self) -> None:
-        """uguu.se no longer resolves in DNS (#157)."""
-        self.assertEqual(settings.IMAGE_HOST_PROVIDERS, ("litterbox",))
+    def test_default_setting_has_catbox_as_backup(self) -> None:
+        """Litterbox alone failed four of five weekly posts (#157)."""
+        self.assertEqual(settings.IMAGE_HOST_PROVIDERS, ("litterbox", "catbox"))
 
     @patch("commons.functions.upload_to_backup", create=True, return_value="https://backup.example/ok.jpg")
     @patch("commons.functions.requests.post")
@@ -215,6 +237,16 @@ class TestUploadToPublicImageHost(TestCase):
         self.assertEqual(url, "https://backup.example/ok.jpg")
         mock_post.assert_called_once()
         mock_backup.assert_called_once()
+
+    @patch("commons.functions.requests.post")
+    def test_regression_157_litterbox_412_uses_catbox(self, mock_post: MagicMock) -> None:
+        """Regression for the 2026-12-21 run: litterbox answered 412 and there was no second host."""
+        mock_post.side_effect = [
+            MagicMock(status_code=412, text="No file!"),
+            MagicMock(status_code=200, text="https://files.catbox.moe/ok.jpg"),
+        ]
+
+        self.assertEqual(upload_to_public_image_host(b"jpeg", "cover.jpg"), "https://files.catbox.moe/ok.jpg")
 
     @patch("commons.functions.time.sleep", MagicMock())
     @patch("commons.functions.requests.post")

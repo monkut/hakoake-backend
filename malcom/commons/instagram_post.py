@@ -6,9 +6,8 @@ reels/video only and rejects image uploads with `400 NotAuthorizedError`.
 
 Each carousel slide must therefore be hosted on a publicly fetchable HTTPS URL
 before container creation. We host on a short-lived public image host (default:
-litterbox.catbox.moe — see ``settings.IMAGE_HOST_PROVIDERS``;
-free, no signup, temporary URLs — long enough for Instagram's async fetch, short
-enough to avoid permanent hosting of transient content).
+litterbox.catbox.moe, whose URLs expire after an hour, with catbox.moe as a backup,
+whose URLs are permanent — see ``settings.IMAGE_HOST_PROVIDERS``; both free, no signup).
 
 Publish flow:
   1. Upload each JPEG to the first working image host → public HTTPS URL

@@ -271,9 +271,9 @@ REQUIRED_BUCKETS = (AWS_S3_DATA_BUCKETNAME,)
 # YouTube settings
 YOUTUBE_CHANNEL_URL = os.getenv("CHANNEL_URL", "")
 
-# Public image hosts for Instagram publishing (commons.functions.IMAGE_HOST_UPLOADERS keys), tried in order.
+# Public image hosts for Instagram publishing (commons.functions.IMAGE_HOST_PROVIDERS_AVAILABLE), tried in order.
 IMAGE_HOST_PROVIDERS = tuple(
-    name.strip() for name in os.getenv("IMAGE_HOST_PROVIDERS", "litterbox").split(",") if name.strip()
+    name.strip() for name in os.getenv("IMAGE_HOST_PROVIDERS", "litterbox,catbox").split(",") if name.strip()
 )
 
 # Instagram settings (Instagram Login path — graph.instagram.com)
