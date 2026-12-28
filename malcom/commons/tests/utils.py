@@ -5,7 +5,6 @@ from unittest.mock import MagicMock
 
 from botocore.exceptions import ClientError
 from django.conf import settings
-
 from malcom.awsclients import S3_CLIENT, S3_RESOURCE
 
 CORS_FILEPATH = Path(__file__).parent.parent / "management" / "commands" / "s3-direct-bucket-cors.json"

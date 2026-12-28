@@ -504,7 +504,7 @@ def _generate_introduction_text(  # noqa: C901, PLR0912, PLR0915
     entry_count = len(playlist_entries)
 
     user_query = [
-        f"For {period_label} write an introduction to selected artists below, "
+        f"For {period_label} write an introduction to selected artists below, "  # noqa: ISC004
         "describing where and when they will perform live."
         "ALWAYS mention the date and day of the week when introducing where/when the artists perform live."
         "IMPORTANT: The listed song is a SAMPLE only — do NOT say or imply the song will be performed. "

@@ -84,7 +84,7 @@ class FeverPopoCrawler(LiveHouseWebsiteCrawler):
             else:
                 asset_content = None
 
-            search_root = asset_content if asset_content else h2.parent
+            search_root = asset_content or h2.parent
 
             # Flyer image
             img = search_root.find("img", src=True)
@@ -117,7 +117,7 @@ class FeverPopoCrawler(LiveHouseWebsiteCrawler):
                 "date": date_str,
                 "open_time": open_time,
                 "start_time": start_time,
-                "performers": performers if performers else [event_name],
+                "performers": performers or [event_name],
                 "performance_name": event_name,
                 "context": "\n".join(context_parts),
             }

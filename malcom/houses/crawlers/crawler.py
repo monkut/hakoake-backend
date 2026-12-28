@@ -562,7 +562,7 @@ class LiveHouseWebsiteCrawler(ABC):  # noqa: B024
             response = self.session.get(url, timeout=self.timeout)
             response.raise_for_status()
             content = response.content
-            filename = url.split("/")[-1].split("?")[0] or f"event_{performance.pk}.jpg"
+            filename = url.rsplit("/", maxsplit=1)[-1].split("?", maxsplit=1)[0] or f"event_{performance.pk}.jpg"
             content_type = response.headers.get("Content-Type", "")
             if "svg" in content_type.lower() or filename.lower().endswith(".svg"):
                 content = cairosvg.svg2png(bytestring=content)
@@ -1133,7 +1133,7 @@ class LiveHouseWebsiteCrawler(ABC):  # noqa: B024
                 performer.name_romaji = part1
 
         # Handle middle dot notation: カタカナ・名前
-        elif "・" in name:
+        elif "・" in name:  # noqa: SIM102
             # This is often used in katakana names, keep as-is but might be kana
             if re.search(r"[\u30A0-\u30FF]", name):  # Contains katakana
                 performer.name_kana = name
