@@ -93,6 +93,21 @@ To run type checker:
 uv run pyright
 ```
 
+## Swapping a band out of the coming weekly playlist
+
+From `malcom/`, before the Monday 22:00 JST job creates the playlist:
+
+```
+# show who takes the place; changes nothing
+uv run python manage.py swap_playlist_performer "LUCY" --dry-run
+# swap
+uv run python manage.py swap_playlist_performer "LUCY"
+```
+
+The command uses the name as stored, and next week unless a Monday (`YYYY-MM-DD`) follows the name.
+It removes the verification of the band's YouTube link, so the band stays out until the link is verified again,
+by hand or by `validate_youtube_sociallinks`.
+
 ## Running tests
 
 This project uses the standard django testsuite for running testcases.
