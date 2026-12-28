@@ -13,6 +13,7 @@ YYYY_MM_DD_LENGTH = 10
 
 LITTERBOX_API_URL = "https://litterbox.catbox.moe/resources/internals/api.php"
 LITTERBOX_TTL = "1h"
+CATBOX_API_URL = "https://catbox.moe/user/api.php"
 UPLOAD_TIMEOUT_SECONDS = 60
 UPLOAD_MAX_ATTEMPTS = 3
 UPLOAD_BACKOFF_SECONDS = 2  # doubles after each failed attempt: 2s, 4s
@@ -26,6 +27,10 @@ class ImageHostUploadError(RuntimeError):
 
 class LitterboxUploadError(ImageHostUploadError):
     """Raised when a litterbox.catbox.moe upload fails."""
+
+
+class CatboxUploadError(ImageHostUploadError):
+    """Raised when a catbox.moe upload fails."""
 
 
 def _post_with_retry(url: str, **kwargs) -> requests.Response:
@@ -51,41 +56,60 @@ def _post_with_retry(url: str, **kwargs) -> requests.Response:
         attempt += 1
 
 
+def _upload_file(
+    host: str,
+    api_url: str,
+    data: dict[str, str],
+    image_bytes: bytes,
+    filename: str,
+    error_class: type[ImageHostUploadError],
+) -> str:
+    """Upload to an API of the catbox.moe family, which answers with the public URL as plain text."""
+    try:
+        response = _post_with_retry(
+            api_url,
+            data={"reqtype": "fileupload", **data},
+            files={"fileToUpload": (filename, image_bytes, "image/jpeg")},
+        )
+    except requests.RequestException as exc:
+        raise error_class(f"{host} upload failed for {filename!r}: {exc}") from exc
+
+    if response.status_code != HTTPStatus.OK:
+        raise error_class(f"{host} upload failed for {filename!r}: HTTP {response.status_code} — {response.text[:200]}")
+
+    url = response.text.strip()
+    if not url.startswith("https://"):
+        raise error_class(f"{host} returned unexpected response for {filename!r}: {url[:200]!r}")
+
+    logger.debug(f"Uploaded {filename!r} to {host}: {url}")
+    return url
+
+
 def upload_to_litterbox(image_bytes: bytes, filename: str = "image.jpg") -> str:
     """Upload bytes to litterbox.catbox.moe anonymously and return the public HTTPS URL.
 
     litterbox.catbox.moe is catbox.moe's temporary-file sibling service. Files expire
     after ``LITTERBOX_TTL`` (currently ``1h``) — ample for Instagram carousel container
-    creation, which completes in seconds. Accepts a multipart POST with
-    ``reqtype=fileupload`` and ``time=<ttl>`` and returns the URL as plain text.
+    creation, which completes in seconds. The ``time`` field is required.
     No API key or signup required. Returned URLs are served from ``litter.catbox.moe``.
     Used wherever a public HTTPS URL is needed briefly for content that is otherwise
     only available as in-process bytes (e.g. Instagram ``image_url`` publishing).
     """
-    try:
-        response = _post_with_retry(
-            LITTERBOX_API_URL,
-            data={"reqtype": "fileupload", "time": LITTERBOX_TTL},
-            files={"fileToUpload": (filename, image_bytes, "image/jpeg")},
-        )
-    except requests.RequestException as exc:
-        raise LitterboxUploadError(f"litterbox upload failed for {filename!r}: {exc}") from exc
+    return _upload_file(
+        "litterbox", LITTERBOX_API_URL, {"time": LITTERBOX_TTL}, image_bytes, filename, LitterboxUploadError
+    )
 
-    if response.status_code != HTTPStatus.OK:
-        raise LitterboxUploadError(
-            f"litterbox upload failed for {filename!r}: HTTP {response.status_code} — {response.text[:200]}"
-        )
 
-    url = response.text.strip()
-    if not url.startswith("https://"):
-        raise LitterboxUploadError(f"litterbox returned unexpected response for {filename!r}: {url[:200]!r}")
+def upload_to_catbox(image_bytes: bytes, filename: str = "image.jpg") -> str:
+    """Upload bytes to catbox.moe anonymously and return the public HTTPS URL.
 
-    logger.debug(f"Uploaded {filename!r} to litterbox: {url}")
-    return url
+    Backup for litterbox. The file stays public for good: an anonymous upload cannot be deleted.
+    """
+    return _upload_file("catbox", CATBOX_API_URL, {}, image_bytes, filename, CatboxUploadError)
 
 
 # Each name has an ``upload_to_<name>(bytes, filename) -> https URL`` function in this module.
-IMAGE_HOST_PROVIDERS_AVAILABLE = ("litterbox",)
+IMAGE_HOST_PROVIDERS_AVAILABLE = ("litterbox", "catbox")
 
 
 def _uploader(name: str) -> Callable[[bytes, str], str]:
