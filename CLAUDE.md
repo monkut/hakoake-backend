@@ -76,13 +76,15 @@ value=$(uv run python manage.py my_command --json | jq -r '.field')
 Instagram's `image_url` / `video_url` publishing needs every slide on a public HTTPS URL
 first. `commons.functions.upload_to_public_image_host()` tries the hosts named in
 `settings.IMAGE_HOST_PROVIDERS` in order and raises `ImageHostUploadError` only when all
-fail. Default chain: `litterbox` (litterbox.catbox.moe, 1h TTL) then `uguu` (uguu.se,
-independently operated, 3h TTL). Override without a code change:
+fail. HTTP 5xx, connection errors and timeouts are retried per host (3 attempts, 2s/4s backoff);
+HTTP 4xx is not. Default: `litterbox` (litterbox.catbox.moe, 1h TTL), currently the only host.
+Override without a code change:
 ```bash
-IMAGE_HOST_PROVIDERS=uguu,litterbox   # comma separated; names from IMAGE_HOST_PROVIDERS_AVAILABLE
+IMAGE_HOST_PROVIDERS=litterbox   # comma separated; names from IMAGE_HOST_PROVIDERS_AVAILABLE
 ```
 Add a provider by writing an `upload_to_<host>(bytes, filename) -> https URL` function that
 raises a subclass of `ImageHostUploadError`, and adding its name to `IMAGE_HOST_PROVIDERS_AVAILABLE`.
+The host must return a direct image URL that Meta's crawler may fetch (no HTML page, no `robots.txt` disallow).
 
 ## Design System
 
