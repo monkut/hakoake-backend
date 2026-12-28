@@ -4,6 +4,7 @@ from pathlib import Path
 from commons.youtube_utils import get_authorized_youtube_client
 from django.core.management.base import BaseCommand, CommandParser
 
+from performers.channel_identity import is_performer_channel
 from performers.models import Performer, PerformerSocialLink, PerformerSong
 
 logger = logging.getLogger(__name__)
@@ -121,7 +122,9 @@ class Command(BaseCommand):
                     channel_id = snippet.get("channelId")
                     channel_title = snippet.get("channelTitle", "")
 
-                    if channel_id:
+                    if channel_id and not is_performer_channel(performer.name, channel_title):
+                        self.stdout.write(f"  Not linked: {performer.name}, the channel is {channel_title}")
+                    elif channel_id:
                         channel_url = f"https://www.youtube.com/channel/{channel_id}"
 
                         PerformerSocialLink.objects.get_or_create(

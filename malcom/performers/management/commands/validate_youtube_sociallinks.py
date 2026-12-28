@@ -6,20 +6,16 @@ from pathlib import Path
 from commons.youtube_utils import get_authorized_youtube_client, parse_iso8601_duration
 from django.core.management.base import BaseCommand, CommandParser
 from django.utils import timezone
+from googleapiclient.errors import HttpError
 
+from performers.channel_identity import is_performer_channel, shows_japan
 from performers.models import PerformerSocialLink
-from performers.normalization import channel_name_matches
 
 logger = logging.getLogger(__name__)
 
 YOUTUBE_READONLY_SCOPES = ["https://www.googleapis.com/auth/youtube.readonly"]
 BATCH_SIZE = 50
 VIDEO_COUNT_THRESHOLD = 10
-
-
-def name_matches(performer_name: str, channel_title: str, channel_description: str) -> bool:
-    """Check if performer name matches channel title or description."""
-    return channel_name_matches(performer_name, channel_title, channel_description)
 
 
 class Command(BaseCommand):
@@ -151,6 +147,7 @@ class Command(BaseCommand):
         # Phase 2: Validate each link
         valid = []
         invalid_name = []
+        no_japan = []
         invalid_videos = []
         not_found = []
 
@@ -164,8 +161,15 @@ class Command(BaseCommand):
                 continue
 
             # Check name match
-            if not name_matches(performer_name, info["title"], info["description"]):
+            if not is_performer_channel(performer_name, info["title"]):
                 invalid_name.append((link, info["title"], info["description"][:80]))
+                continue
+
+            # Another act can have the same name, so the channel must point to Japan
+            if not shows_japan(info["country"], info["title"], info["description"]) and (
+                info["country"] or not shows_japan("", *self._fetch_upload_titles(youtube, info["uploads_playlist_id"]))
+            ):
+                no_japan.append((link, info["title"], info["country"]))
                 continue
 
             # Quick video count check
@@ -195,6 +199,13 @@ class Command(BaseCommand):
             self.stdout.write(self.style.ERROR(f"\nNAME MISMATCH ({len(invalid_name)}):"))
             for link, title, _desc in invalid_name:
                 self.stdout.write(f"  ✗ {link.performer.id} {link.performer.name} -> channel: {title}")
+
+        if no_japan:
+            self.stdout.write(self.style.WARNING(f"\nNO SIGN OF JAPAN ({len(no_japan)}), check by hand:"))
+            for link, title, country in no_japan:
+                self.stdout.write(
+                    f"  ! {link.performer.id} {link.performer.name} -> {title} ({country or 'no country'})"
+                )
 
         if invalid_videos:
             self.stdout.write(self.style.WARNING(f"\nINSUFFICIENT VIDEOS ({len(invalid_videos)}):"))
@@ -239,6 +250,7 @@ class Command(BaseCommand):
 
         self.stdout.write(
             f"\nSummary: {len(valid)} valid, {len(invalid_name)} name mismatch, "
+            f"{len(no_japan)} no sign of Japan, "
             f"{len(invalid_videos)} insufficient videos, {len(not_found)} not found, "
             f"{len(unknown_links)} unknown format"
         )
@@ -267,6 +279,7 @@ class Command(BaseCommand):
                     channel_info[cid] = {
                         "title": snippet.get("title", ""),
                         "description": snippet.get("description", ""),
+                        "country": snippet.get("country", ""),
                         "video_count": int(stats.get("videoCount", 0)),
                         "uploads_playlist_id": content.get("relatedPlaylists", {}).get("uploads", ""),
                     }
@@ -304,12 +317,26 @@ class Command(BaseCommand):
                 "_channel_id": item["id"],
                 "title": snippet.get("title", ""),
                 "description": snippet.get("description", ""),
+                "country": snippet.get("country", ""),
                 "video_count": int(stats.get("videoCount", 0)),
                 "uploads_playlist_id": content.get("relatedPlaylists", {}).get("uploads", ""),
             }
         except Exception as e:  # noqa: BLE001
             self.stderr.write(self.style.ERROR(f"  API error for handle {handle}: {e}"))
             return None
+
+    def _fetch_upload_titles(self, youtube, uploads_playlist_id: str) -> list[str]:  # noqa: ANN001
+        """Return the titles of the channel's recent uploads."""
+        if not uploads_playlist_id:
+            return []
+        try:
+            response = (
+                youtube.playlistItems().list(part="snippet", playlistId=uploads_playlist_id, maxResults=20).execute()
+            )
+        except HttpError as e:
+            logger.warning(f"Error reading uploads of playlist {uploads_playlist_id}: {e}")
+            return []
+        return [item["snippet"]["title"] for item in response.get("items", [])]
 
     def _count_long_videos(self, youtube, uploads_playlist_id: str, min_count: int = 3) -> int:  # noqa: ANN001
         """Count videos over 60 seconds in the uploads playlist."""
