@@ -28,11 +28,13 @@ from commons.design import (
     VIDEO_WIDESCREEN,
     apply_paper_grain,
     body_font,
+    bold_body_font,
     brand_wash_canvas,
     build_qr_code,
     display_font,
     draw_corner_wordmark,
     draw_torn_edge,
+    fit_text,
     load_brand_background,
     scale_to_fill,
     wrap_text,
@@ -46,7 +48,7 @@ from django.utils import timezone
 from moviepy import AudioFileClip, CompositeAudioClip, ImageClip, concatenate_audioclips, concatenate_videoclips
 from moviepy.audio import fx as afx
 from performers.models import Performer, PerformerSocialLink, PerformerSong
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 from pydub import AudioSegment
 from pydub.generators import WhiteNoise
 
@@ -658,8 +660,7 @@ def render_video_intro_slide(
         line_h = col_h // max(len(col_entries), 1)
         line_h = max(70, min(line_h, 110))
         num_font = display_font(int(line_h * 0.85))
-        name_font = display_font(int(line_h * 0.5))
-        max_name_w = (video_w // 2) - col_x - SP_LG - 140
+        max_name_w = (video_w // 2 if col_idx == 0 else video_w) - col_x - SP_LG - 140
 
         for i, (pos, name, spotlight) in enumerate(col_entries):
             y = col_top + i * line_h
@@ -671,15 +672,10 @@ def render_video_intro_slide(
                 anchor="lm",
             )
             display_name = name + (" ★" if spotlight else "")
-            lines = wrap_text(draw, display_name, name_font, max_name_w)
-            if lines:
-                draw.text(
-                    (col_x + 130, y + line_h // 2),
-                    lines[0],
-                    font=name_font,
-                    fill=AGED_CREAM,
-                    anchor="lm",
-                )
+            name_font, lines = fit_text(
+                draw, display_name, display_font, size=int(line_h * 0.5), min_size=24, max_width=max_name_w
+            )
+            draw.text((col_x + 130, y + line_h // 2), lines[0], font=name_font, fill=AGED_CREAM, anchor="lm")
 
     # --- Corner wordmark ---
     draw_corner_wordmark(draw, (SP_XL, video_h - SP_LG), anchor="lb", color=INK_GRAY, size=20)
@@ -720,29 +716,35 @@ def render_video_performer_slide(  # noqa: C901, PLR0913, PLR0915
     draw.text((rail_x, SP_LG + 40), f"{position:02d}", font=numeral_font, fill=FLYER_RED, anchor="lt")
 
     # --- Performer name (display serif) ---
-    name_font = display_font(80)
     name_y = SP_LG + 320
-    name_lines = wrap_text(draw, performer.name, name_font, rail_w)
-    for line in name_lines[:2]:
+    name_font, name_lines = fit_text(
+        draw, performer.name, display_font, size=80, min_size=40, max_width=rail_w, max_lines=2
+    )
+    for line in name_lines:
         draw.text((rail_x, name_y), line, font=name_font, fill=AGED_CREAM, anchor="lt")
         name_y += 88
 
     if performer.name_romaji and performer.name_romaji.lower() != performer.name.lower():
-        romaji_font = body_font(34)
-        draw.text((rail_x, name_y), performer.name_romaji, font=romaji_font, fill=INK_GRAY, anchor="lt")
+        romaji_font, romaji_lines = fit_text(
+            draw, performer.name_romaji, body_font, size=34, min_size=20, max_width=rail_w
+        )
+        draw.text((rail_x, name_y), romaji_lines[0], font=romaji_font, fill=INK_GRAY, anchor="lt")
         name_y += 44
 
     # --- Song title ---
     if song_title:
-        song_font = body_font(28, bold=False)
-        draw.text((rail_x, name_y + SP_SM), f'"{song_title}"', font=song_font, fill=AGED_CREAM, anchor="lt")
-        name_y += SP_SM + 36
+        song_font, song_lines = fit_text(
+            draw, f'"{song_title}"', body_font, size=28, min_size=20, max_width=rail_w, max_lines=2
+        )
+        name_y += SP_SM
+        for line in song_lines:
+            draw.text((rail_x, name_y), line, font=song_font, fill=AGED_CREAM, anchor="lt")
+            name_y += 36
 
     # --- Venue + date ---
     if venue_name or performance_date:
         meta_top = name_y + SP_SM
         date_font = body_font(28, bold=True)
-        venue_font = body_font(28, bold=True)
         if performance_date:
             draw.text(
                 (rail_x, meta_top),
@@ -753,7 +755,8 @@ def render_video_performer_slide(  # noqa: C901, PLR0913, PLR0915
             )
             meta_top += 38
         if venue_name:
-            draw.text((rail_x, meta_top), venue_name, font=venue_font, fill=AGED_CREAM, anchor="lt")
+            venue_font, venue_lines = fit_text(draw, venue_name, bold_body_font, size=28, min_size=20, max_width=rail_w)
+            draw.text((rail_x, meta_top), venue_lines[0], font=venue_font, fill=AGED_CREAM, anchor="lt")
 
     # --- Right-column QR cards ---
     qr_targets: list[tuple[str, str]] = []
@@ -952,8 +955,8 @@ def _render_intro_row(
     image_path: Path | None,
     venue_label: str | None,
     date_label: str | None,
-    name_font: ImageFont.FreeTypeFont,
-    meta_font: ImageFont.FreeTypeFont,
+    name_font_size: int,
+    meta_font_size: int,
 ) -> None:
     """Render one performer row on the intro slide (thumbnail + name + venue/date)."""
     thumb_y = row_y + SP_MD
@@ -969,14 +972,22 @@ def _render_intro_row(
 
     name_display = name + (" ★" if spotlight else "")
     name_y = row_y + int(line_h * 0.30)
-    draw.text((text_left, name_y), name_display, font=name_font, fill=AGED_CREAM, anchor="lm")
+    max_w = canvas.width - text_left - SP_LG
+    # All rows share one size. Only a name that is too long for the smallest one ends with an ellipsis.
+    name_font, name_lines = fit_text(
+        draw, name_display, display_font, size=name_font_size, min_size=name_font_size, max_width=max_w
+    )
+    draw.text((text_left, name_y), name_lines[0], font=name_font, fill=AGED_CREAM, anchor="lm")
 
     if venue_label or date_label:
         meta_parts = [f"@{venue_label}"] if venue_label else []
         if date_label:
             meta_parts.append(date_label)
         meta_y = row_y + int(line_h * 0.65)
-        draw.text((text_left, meta_y), "  ".join(meta_parts), font=meta_font, fill=INK_GRAY, anchor="lm")
+        meta_font, meta_lines = fit_text(
+            draw, "  ".join(meta_parts), body_font, size=meta_font_size, min_size=20, max_width=max_w
+        )
+        draw.text((text_left, meta_y), meta_lines[0], font=meta_font, fill=INK_GRAY, anchor="lm")
 
 
 def render_shorts_intro_slide(
@@ -1016,7 +1027,6 @@ def render_shorts_intro_slide(
     thumb_size = line_h - SP_MD * 2
     text_left = SP_LG + thumb_size + SP_MD
     meta_font_size = max(24, min(int(line_h * 0.18), 36))
-    meta_font = body_font(meta_font_size)
     max_name_w = video_w - text_left - SP_LG
 
     name_font_size = min(int(line_h * 0.38), 96)
@@ -1025,7 +1035,6 @@ def render_shorts_intro_slide(
         if all(len(wrap_text(draw, n + (" ★" if s else ""), _candidate, max_name_w)) == 1 for _, n, s, *_ in entries):
             break
         name_font_size -= 4
-    name_font = display_font(name_font_size)
 
     for i, (pos, name, spotlight, image_path, venue_label, date_label) in enumerate(entries):
         _render_intro_row(
@@ -1041,8 +1050,8 @@ def render_shorts_intro_slide(
             image_path=image_path,
             venue_label=venue_label,
             date_label=date_label,
-            name_font=name_font,
-            meta_font=meta_font,
+            name_font_size=name_font_size,
+            meta_font_size=meta_font_size,
         )
 
     draw_corner_wordmark(draw, (SP_LG, video_h - SP_LG), anchor="lb", color=INK_GRAY, size=20)
@@ -1118,24 +1127,28 @@ def render_shorts_performer_slide(  # noqa: PLR0913, PLR0915
     if artist_url:
         cursor_y = card_y + card_size + SP_MD
 
-    name_font = display_font(96)
-    name_lines = wrap_text(draw, performer.name, name_font, text_max_w)
-    for line in name_lines[:2]:
+    name_font, name_lines = fit_text(
+        draw, performer.name, display_font, size=96, min_size=44, max_width=text_max_w, max_lines=2
+    )
+    for line in name_lines:
         draw.text((text_left, cursor_y), line, font=name_font, fill=AGED_CREAM, anchor="lt")
         cursor_y += 104
 
     if performer.name_romaji and performer.name_romaji.lower() != performer.name.lower():
-        romaji_font = body_font(36)
-        draw.text((text_left, cursor_y), performer.name_romaji, font=romaji_font, fill=INK_GRAY, anchor="lt")
+        romaji_font, romaji_lines = fit_text(
+            draw, performer.name_romaji, body_font, size=36, min_size=20, max_width=text_max_w
+        )
+        draw.text((text_left, cursor_y), romaji_lines[0], font=romaji_font, fill=INK_GRAY, anchor="lt")
         cursor_y += 48
 
     if song_title:
-        song_font = display_font(72)
         song_text = f"♪ {song_title}"
         song_wrap_w = video_w - SP_LG * 2
-        song_lines = wrap_text(draw, song_text, song_font, song_wrap_w)
+        song_font, song_lines = fit_text(
+            draw, song_text, display_font, size=72, min_size=40, max_width=song_wrap_w, max_lines=2
+        )
         cursor_y += SP_SM
-        for line in song_lines[:2]:
+        for line in song_lines:
             draw.text((video_w // 2, cursor_y), line, font=song_font, fill=AGED_CREAM, anchor="mt")
             cursor_y += 82
         cursor_y += SP_SM
@@ -1152,9 +1165,10 @@ def render_shorts_performer_slide(  # noqa: PLR0913, PLR0915
         cursor_y += SP_MD + 42
 
     if venue_name:
-        venue_font = body_font(32, bold=True)
-        venue_lines = wrap_text(draw, venue_name, venue_font, text_max_w)
-        for line in venue_lines[:2]:
+        venue_font, venue_lines = fit_text(
+            draw, venue_name, bold_body_font, size=32, min_size=22, max_width=text_max_w, max_lines=2
+        )
+        for line in venue_lines:
             draw.text((text_left, cursor_y), line, font=venue_font, fill=AGED_CREAM, anchor="lt")
             cursor_y += 42
 

@@ -17,11 +17,15 @@ import functools
 import logging
 import random
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import qrcode
 from django.conf import settings
 from PIL import Image, ImageDraw, ImageFont
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +109,11 @@ def body_font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | Imag
     return _load_font(_BODY_BOLD_FALLBACKS if bold else _BODY_REGULAR_FALLBACKS, size)
 
 
+def bold_body_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Bold body face, in the form that fit_text takes."""
+    return body_font(size, bold=True)
+
+
 # --- CJK availability check ---
 # The final fallback in every chain (DejaVu) is Latin-only, so if every CJK face
 # is missing the chains still "succeed" and Japanese text silently renders as
@@ -161,28 +170,93 @@ def verify_cjk_font_available() -> bool:
 # --- Layout helpers ---
 
 
-def wrap_text(
-    draw: ImageDraw.ImageDraw,
-    text: str,
-    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
-    max_width: int,
-) -> list[str]:
-    """Split text into lines that fit within max_width pixels."""
-    words = text.split()
+type Font = ImageFont.FreeTypeFont | ImageFont.ImageFont
+
+# Japanese line breaking: these do not start a line, or do not end one.
+_NOT_AT_LINE_START = frozenset(
+    "、。，．・：；？！ー々」』】〕）］｝〉》”’ぁぃぅぇぉっゃゅょァィゥェォッャュョ),.!?:;]}"
+)
+_NOT_AT_LINE_END = frozenset("「『【〔（［｛〈《“‘([{")
+
+# How far fit_text shrinks a text to keep its words whole.
+_MIN_SHRINK = 0.6
+
+
+def _break_word(draw: ImageDraw.ImageDraw, word: str, font: Font, max_width: int) -> list[str]:
+    """Split a word that is wider than max_width between its characters."""
     lines: list[str] = []
     current = ""
-    for word in words:
-        test = f"{current} {word}".strip()
-        bbox = draw.textbbox((0, 0), test, font=font)
-        if bbox[2] - bbox[0] <= max_width:
-            current = test
+    for char in word:
+        if current and draw.textlength(current + char, font=font) > max_width:
+            cut = len(current)
+            text = current + char
+            while cut > 1 and (text[cut] in _NOT_AT_LINE_START or text[cut - 1] in _NOT_AT_LINE_END):
+                cut -= 1
+            if cut == 1:
+                cut = len(current)
+            lines.append(text[:cut])
+            current = text[cut:]
         else:
-            if current:
-                lines.append(current)
+            current += char
+    return [*lines, current]
+
+
+def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: Font, max_width: int) -> list[str]:
+    """Split text into lines that fit within max_width pixels.
+
+    Breaks at spaces, and inside a word only if the word alone is too wide, as
+    Japanese names and titles often are.
+    """
+    lines: list[str] = []
+    current = ""
+    for word in text.split():
+        candidate = f"{current} {word}".strip()
+        if draw.textlength(candidate, font=font) <= max_width:
+            current = candidate
+        elif draw.textlength(word, font=font) <= max_width:
+            lines.append(current)
             current = word
+        else:
+            *full, current = _break_word(draw, candidate, font, max_width)
+            lines.extend(full)
     if current:
         lines.append(current)
     return lines or [text]
+
+
+def fit_text(  # noqa: PLR0913
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font_for_size: Callable[[int], Font],
+    *,
+    size: int,
+    min_size: int,
+    max_width: int,
+    max_lines: int = 1,
+) -> tuple[Font, list[str]]:
+    """Return the font and lines for a text that must stay within max_width.
+
+    Shrinks by up to 40% to keep words whole. Beyond that, takes the largest size
+    at which the text fits with breaks inside words. A text that is too long even
+    at min_size ends with an ellipsis.
+    """
+    sizes = [*range(size, min_size, -4), min_size]
+    for keep_words in (True, False):
+        for candidate in sizes:
+            if keep_words and candidate < size * _MIN_SHRINK:
+                break
+            font = font_for_size(candidate)
+            if keep_words and any(draw.textlength(word, font=font) > max_width for word in text.split()):
+                continue
+            lines = wrap_text(draw, text, font, max_width)
+            if len(lines) <= max_lines:
+                return font, lines
+    font = font_for_size(min_size)
+    lines = wrap_text(draw, text, font, max_width)[:max_lines]
+    while len(lines[-1]) > 1 and draw.textlength(f"{lines[-1]}…", font=font) > max_width:
+        lines[-1] = lines[-1][:-1]
+    lines[-1] = f"{lines[-1].rstrip()}…"
+    return font, lines
 
 
 @functools.lru_cache(maxsize=4)
