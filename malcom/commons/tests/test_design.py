@@ -15,21 +15,27 @@ from PIL import Image, ImageDraw
 
 from commons.design import (
     AGED_CREAM,
+    ASH,
     FLYER_RED,
+    INK_GRAY,
     INSTAGRAM_SQUARE,
     PAPER_BLACK,
     VIDEO_WIDESCREEN,
+    _split_name,
     apply_paper_grain,
     body_font,
     display_font,
     draw_corner_wordmark,
-    draw_torn_edge,
+    fit_block,
     fit_text,
+    label_font_for,
     paper_grain,
+    paste_sheet,
     scale_to_fill,
     verify_cjk_font_available,
     wrap_text,
 )
+from commons.tests.utils import contrast
 
 JAPANESE_SAMPLE = "残響のリフレイン"
 LATIN_SAMPLE = "HK0-AK3"
@@ -53,6 +59,26 @@ class TestPalette(TestCase):
             for channel in color:
                 self.assertGreaterEqual(channel, 0)
                 self.assertLessEqual(channel, 255)
+
+
+class TestContrast(TestCase):
+    """WCAG 2 contrast: 4.5:1 for small text, 3:1 for large text such as names, dates and numbers."""
+
+    def test_small_text(self) -> None:
+        pairs = (
+            (AGED_CREAM, PAPER_BLACK),
+            (ASH, PAPER_BLACK),
+            (INK_GRAY, AGED_CREAM),
+            (PAPER_BLACK, AGED_CREAM),
+            (PAPER_BLACK, FLYER_RED),
+        )
+        for text, ground in pairs:
+            with self.subTest(text=text, ground=ground):
+                self.assertGreaterEqual(contrast(text, ground), 4.5)
+
+    def test_large_text(self) -> None:
+        self.assertGreaterEqual(contrast(FLYER_RED, PAPER_BLACK), 3)
+        self.assertGreaterEqual(contrast(FLYER_RED, AGED_CREAM), 3)
 
 
 class TestFontLoaders(TestCase):
@@ -143,10 +169,42 @@ class TestLayoutHelpers(TestCase):
         out = scale_to_fill(wide, (500, 500))
         self.assertEqual(out.size, (500, 500))
 
-    def test_draw_torn_edge_does_not_raise(self) -> None:
-        img = Image.new("RGB", (400, 400), AGED_CREAM)
-        draw = ImageDraw.Draw(img)
-        draw_torn_edge(draw, y=200, width=400, color=PAPER_BLACK)
+    def test_sheet_covers_its_box_and_leaves_the_rest(self) -> None:
+        img = Image.new("RGB", (400, 400), PAPER_BLACK)
+        paste_sheet(img, (0, 0, 400, 200), AGED_CREAM, torn="bottom")
+        self.assertEqual(img.getpixel((200, 5)), AGED_CREAM)
+        self.assertEqual(img.getpixel((200, 150)), AGED_CREAM)
+        self.assertEqual(img.getpixel((200, 201)), PAPER_BLACK)
+
+    def test_split_name_breaks_where_the_script_changes(self) -> None:
+        self.assertEqual(_split_name("センチメンタル思春期"), ["センチメンタル", "思春期"])
+        self.assertEqual(_split_name("稲アレルギー"), ["稲", "アレルギー"])
+        self.assertEqual(_split_name("長い名前"), ["長い", "名前"])
+        self.assertEqual(_split_name("With A Splash"), ["With", " A", " Splash"])
+        self.assertEqual(_split_name(""), [])
+
+    def test_fit_block_stays_in_its_box_and_keeps_the_name(self) -> None:
+        draw = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+        names = ("町田魔子", "センチメンタル思春期", "With A Splash", "a", "", "長い名前" * 30, "x" * 80)
+        for name in names:
+            for width, height in ((984, 380), (580, 150)):
+                block = fit_block(draw, name, max_width=width, max_height=height)
+                with self.subTest(name=name, width=width):
+                    self.assertLessEqual(block.height, height)
+                    for line in block.lines:
+                        self.assertLessEqual(draw.textlength(line.text, font=line.font), width * 1.02)
+                    shown = "".join(line.text for line in block.lines).replace(" ", "")
+                    self.assertTrue(shown.endswith("…") or shown == name.replace(" ", ""))
+
+    def test_fit_block_sets_a_name_far_larger_than_the_text_around_it(self) -> None:
+        draw = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+        block = fit_block(draw, "センチメンタル思春期", max_width=984, max_height=380)
+        self.assertEqual([line.text for line in block.lines], ["センチメンタル", "思春期"])
+        self.assertGreater(min(line.font.size for line in block.lines), 100)
+
+    def test_label_font_covers_japanese(self) -> None:
+        self.assertEqual(label_font_for("Shibuya La.mama")(40).getname()[0], "Barlow Condensed")
+        self.assertNotEqual(label_font_for("渋谷CLUB QUATTRO")(40).getname()[0], "Barlow Condensed")
 
     def test_draw_corner_wordmark_does_not_raise(self) -> None:
         img = Image.new("RGB", (400, 400), PAPER_BLACK)

@@ -134,11 +134,9 @@ def _is_near_paper_black(pixel: tuple[int, int, int], tolerance: int = 15) -> bo
 
 
 class TestPerformerCardFallback(TestCase):
-    """Regression guard for #57: insta-background.png must be used when no performer/event image exists.
+    """Regression guard for #57: the upper part of the card is not black without a performer image.
 
-    Commit 7b7dbd5 (design-system refactor) dropped the insta-background.png
-    step originally introduced in b8aced6, so the fallback chain jumped
-    straight to solid PAPER_BLACK.
+    Since #189 the name of the artist fills a cream sheet there.
     """
 
     def _make_performer_with_no_images(self) -> MagicMock:
@@ -151,13 +149,10 @@ class TestPerformerCardFallback(TestCase):
             setattr(performer, field, empty_field)
         return performer
 
-    def test_uses_insta_background_when_performer_and_brand_bg_unavailable(self) -> None:
-        """With no performer images AND brand background patched to None, the photo
-        region must still have colour — proving insta-background.png was applied.
-        """
+    def test_card_without_any_image_is_not_black(self) -> None:
         performer = self._make_performer_with_no_images()
 
-        with patch("commons.instagram_images.load_brand_background", return_value=None):
+        with patch("commons.design.load_brand_background", return_value=None):
             result = generate_performer_card(performer, position=1, schedules=[])
 
         img = Image.open(io.BytesIO(result)).convert("RGB")
@@ -173,6 +168,5 @@ class TestPerformerCardFallback(TestCase):
         self.assertGreater(
             len(non_black),
             len(pixels) // 2,
-            f"Performer card photo region fell through to solid PAPER_BLACK at row {sample_y}; "
-            f"insta-background.png fallback not applied. Sampled pixels: {pixels}",
+            f"Performer card is solid PAPER_BLACK at row {sample_y}. Sampled pixels: {pixels}",
         )

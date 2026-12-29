@@ -92,7 +92,8 @@ The host must return a direct image URL that Meta's crawler may fetch (no HTML p
 All Instagram carousel slides and playlist video slides share a single
 visual system defined in `malcom/commons/design.py` (palette, fonts,
 spacing, layout helpers). Display type is **Shippori Mincho B1 Bold**
-(committed under `malcom/commons/fonts/`); body type is Noto Sans CJK JP.
+(committed under `malcom/commons/fonts/`), numbers and labels are
+Barlow Condensed Bold (same place); other Japanese text is Noto Sans CJK JP.
 The aesthetic is documented in `DESIGN.md` at the repo root — read it
 before adding new slide layouts so the two pipelines do not drift again.
 

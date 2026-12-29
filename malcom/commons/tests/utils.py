@@ -47,3 +47,16 @@ def reset_buckets() -> list[str | None]:
         S3_CLIENT.put_bucket_cors(Bucket=bucket_name, CORSConfiguration=cors_config_json)
 
     return buckets
+
+
+def _luminance(color: tuple[int, int, int]) -> float:
+    dark_limit = 0.04045
+    parts = [c / 255 for c in color]
+    parts = [c / 12.92 if c <= dark_limit else ((c + 0.055) / 1.055) ** 2.4 for c in parts]
+    return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+
+
+def contrast(one: tuple[int, int, int], other: tuple[int, int, int]) -> float:
+    """Return the WCAG 2 contrast ratio of two colors."""
+    low, high = sorted((_luminance(one), _luminance(other)))
+    return (high + 0.05) / (low + 0.05)
