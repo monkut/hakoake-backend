@@ -13,6 +13,7 @@ from commons import instagram_post
 from commons.instagram_post import (
     InstagramContainerError,
     post_carousel,
+    post_story,
     wait_for_container_finished,
 )
 
@@ -57,6 +58,46 @@ class TestWaitForContainerFinished(TestCase):
             wait_for_container_finished("17999999", "tok")
 
         self.assertIn("ERROR", str(cm.exception))
+
+    @patch("commons.instagram_post.time.sleep", return_value=None)
+    @patch("commons.instagram_post.requests.get")
+    def test_timeout_reports_last_status(self, mock_get: MagicMock, mock_sleep: MagicMock) -> None:
+        mock_get.return_value = MagicMock(
+            json=lambda: {"status_code": "IN_PROGRESS", "status": "In Progress: still processing"},
+            raise_for_status=lambda: None,
+        )
+
+        with self.assertRaises(InstagramContainerError) as cm:
+            wait_for_container_finished("17999999", "tok")
+
+        self.assertIn("within 60s", str(cm.exception))
+        self.assertIn("In Progress: still processing", str(cm.exception))
+
+
+class TestPostStory(TestCase):
+    @patch("commons.instagram_post.publish_media", return_value="story-1")
+    @patch("commons.instagram_post.create_story_container", return_value="c1")
+    @patch("commons.instagram_post.upload_to_public_image_host", return_value="https://files.catbox.moe/a.mp4")
+    @patch("commons.instagram_post.time.sleep", return_value=None)
+    @patch("commons.instagram_post.requests.get")
+    def test_waits_minutes_for_a_slow_video(
+        self,
+        mock_get: MagicMock,
+        mock_sleep: MagicMock,
+        mock_upload: MagicMock,
+        mock_create: MagicMock,
+        mock_publish: MagicMock,
+    ) -> None:
+        """AC of #185: a video that Instagram processes for 9 minutes is still published."""
+
+        def status() -> dict[str, str]:
+            waited = sum(call.args[0] for call in mock_sleep.call_args_list)
+            return {"status_code": "FINISHED" if waited >= 9 * 60 else "IN_PROGRESS"}
+
+        mock_get.return_value = MagicMock(json=status, raise_for_status=lambda: None)
+
+        self.assertEqual(post_story("u", "tok", b"mp4", "story.mp4"), "story-1")
+        mock_publish.assert_called_once_with("u", "tok", "c1")
 
 
 class TestPostCarousel(TestCase):
