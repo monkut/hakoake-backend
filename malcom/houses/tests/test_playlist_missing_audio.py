@@ -60,7 +60,14 @@ class TestMissingAudio(TestCase):
         mock_download.side_effect = lambda song: None if song.title == "silent" else MagicMock()
         out = StringIO()
 
-        call_command("create_weekly_playlist", WEEK_START.isoformat(), "--top-n", "1", "--dry-run", stdout=out)
+        call_command(
+            "create_weekly_playlist",
+            WEEK_START.isoformat(),
+            "--top-n=1",
+            "--dry-run",
+            "--secrets-file=none",
+            stdout=out,
+        )
 
         self.assertIn("Skipping silent: audio download failed", out.getvalue())
         self.assertIn("audible: audible", out.getvalue())

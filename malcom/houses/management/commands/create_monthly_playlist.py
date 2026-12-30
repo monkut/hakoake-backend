@@ -7,7 +7,8 @@ This command:
     - exclude songs shorter than MIN_SONG_SELECTION_DURATION_SECONDS (default: 25 seconds)
     - exclude songs longer than MAX_SONG_SELECTION_DURATION_MINUTES (default: 10 minutes)
     - exclude songs already in any playlist
-2. For each performer, selects their most popular song (by youtube_view_count)
+2. For each performer, selects their most popular song (by youtube_view_count) whose video, checked on YouTube, is
+   the performer's, and stores its real title and length
 3. Creates a YouTube playlist with these songs
 4. Creates MonthlyPlaylist and MonthlyPlaylistEntry records
 5. Updates playlist_weight:
@@ -21,14 +22,16 @@ from pathlib import Path
 from commons.functions import get_month_end, parse_month
 from commons.youtube_utils import add_video_to_playlist, create_youtube_playlist
 from django.conf import settings
-from django.core.management import BaseCommand, CommandParser
+from django.core.management import BaseCommand, CommandError, CommandParser
 from django.db import transaction
 from django.db.models import F, Min, Q
 from django.utils import timezone
+from googleapiclient.errors import HttpError
 from houses.formatting import build_lineup_lines, build_playlist_description
 from houses.functions import download_performer_song_audio
 from houses.models import MonthlyPlaylist, MonthlyPlaylistEntry
 from performers.models import Performer, PerformerSong
+from performers.video_check import pick_song
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +144,7 @@ class Command(BaseCommand):
             # Exclude songs already in any playlist
             min_duration_seconds = settings.MIN_SONG_SELECTION_DURATION_SECONDS
             max_duration_seconds = settings.MAX_SONG_SELECTION_DURATION_MINUTES * 60
-            most_popular_song = (
+            candidate_songs = (
                 PerformerSong.objects.filter(
                     performer=performer,
                     youtube_video_id__isnull=False,
@@ -151,8 +154,16 @@ class Command(BaseCommand):
                 .exclude(youtube_video_id="")
                 .exclude(id__in=songs_in_playlists)
                 .order_by("-youtube_view_count", "title")
-                .first()
             )
+            try:
+                most_popular_song = pick_song(performer, candidate_songs, secrets_file)
+            except HttpError as e:
+                raise CommandError(f"Could not check the songs on YouTube: {e}") from e
+            if not most_popular_song:
+                self.stdout.write(self.style.WARNING(f"  Skipping {performer.name}: no song with a video of theirs"))
+                continue
+            if not dry_run:
+                most_popular_song.save(update_fields=["title", "youtube_duration_seconds", "updated_datetime"])
 
             if most_popular_song and most_popular_song.youtube_video_id not in used_video_ids:
                 if not download_performer_song_audio(most_popular_song):

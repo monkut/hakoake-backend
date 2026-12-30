@@ -209,7 +209,7 @@ class TestGetVideoDurations(TestCase):
         self.assertEqual(mock_youtube.videos.return_value.list.call_count, 2)
 
     @patch("commons.youtube_utils.get_authorized_youtube_client")
-    def test_http_error_skips_batch_returns_partial(self, mock_get_client: MagicMock) -> None:
+    def test_http_error_is_raised(self, mock_get_client: MagicMock) -> None:
         mock_youtube = MagicMock()
         mock_get_client.return_value = mock_youtube
 
@@ -220,9 +220,8 @@ class TestGetVideoDurations(TestCase):
             mock_resp, b"Server Error"
         )
 
-        result = get_video_durations(
-            ["vid_a", "vid_b"],
-            Path("/tmp/client_secret.json"),  # noqa: S108
-        )
-
-        self.assertEqual(result, {})
+        with self.assertRaises(googleapiclient.errors.HttpError):
+            get_video_durations(
+                ["vid_a", "vid_b"],
+                Path("/tmp/client_secret.json"),  # noqa: S108
+            )
