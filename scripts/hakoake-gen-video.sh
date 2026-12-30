@@ -5,7 +5,11 @@
 # 2. Looks up the created playlist's DB id
 # 3. Generates the playlist video
 # 4. Generates and uploads the YouTube Shorts version
-# 5. Posts the Instagram carousel announcement
+# 5. Posts the Instagram Story
+# 6. Posts the Instagram carousel announcement
+#
+# A failed Story does not stop the carousel, but the run ends with an error.
+# A re-run then posts only what is missing.
 #
 # Manual recovery: FORCE_DATE=2026-06-08 bash scripts/hakoake-gen-video.sh
 set -euo pipefail
@@ -24,8 +28,8 @@ else
 fi
 LOGFILE="$LOG_DIR/hakoake-gen-video-${MONDAY}.log"
 
-# Tee all output (stdout + stderr) to a dated log file
-exec > >(tee "$LOGFILE") 2>&1
+# Tee all output (stdout + stderr) to a dated log file. A retry adds to it.
+exec > >(tee -a "$LOGFILE") 2>&1
 
 echo "Creating weekly playlist for week starting ${MONDAY}..."
 cd "$HAKOAKE_DIR"
@@ -34,12 +38,19 @@ uv run python manage.py create_weekly_playlist "$MONDAY"
 echo "Looking up playlist DB id for ${MONDAY}..."
 playlist_db_id=$(uv run python manage.py list_weekly_playlist "$MONDAY" --json | jq -r '.id')
 
+post_story() {
+    echo "Posting Instagram Story for playlist id=${playlist_db_id}..."
+    uv run python manage.py generate_weekly_playlist_video "$playlist_db_id" --format story
+}
+
 # Guard: skip the expensive video generation and Instagram post if this playlist was
 # already announced. post_weekly_playlist has its own idempotency guard (instagram_post_id)
 # but checking here avoids re-running the slow video-generation steps unnecessarily.
 already_posted=$(uv run python manage.py list_weekly_playlist "$MONDAY" --json | jq -r '.instagram_post_id // empty')
 if [[ -n "$already_posted" ]]; then
-    echo "Playlist ${playlist_db_id} (${MONDAY}) already posted to Instagram (post_id=${already_posted}); skipping."
+    echo "Playlist ${playlist_db_id} (${MONDAY}) already posted to Instagram (post_id=${already_posted}); only the Story is checked."
+    # Does nothing when the Story is posted as well.
+    post_story
     exit 0
 fi
 
@@ -49,10 +60,15 @@ uv run python manage.py generate_weekly_playlist_video "$playlist_db_id"
 echo "Generating and uploading YouTube Shorts for playlist id=${playlist_db_id}..."
 uv run python manage.py generate_weekly_playlist_video "$playlist_db_id" --format shorts
 
-echo "Posting Instagram Story for playlist id=${playlist_db_id}..."
-uv run python manage.py generate_weekly_playlist_video "$playlist_db_id" --format story
+story_failed=0
+post_story || story_failed=1
 
 echo "Posting weekly playlist announcement to Instagram..."
 uv run python manage.py post_weekly_playlist --playlist-id="$playlist_db_id"
+
+if [[ "$story_failed" -ne 0 ]]; then
+    echo "The Instagram Story was not posted; see the error above." >&2
+    exit 1
+fi
 
 echo "Done."

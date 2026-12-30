@@ -6,7 +6,7 @@ from commons.instagram_post import post_story
 from commons.instagram_utils import get_instagram_token
 from commons.youtube_utils import insert_video_at_position, post_video_comment, upload_video_to_youtube
 from django.conf import settings
-from django.core.management.base import BaseCommand, CommandParser
+from django.core.management.base import BaseCommand, CommandError, CommandParser
 from django.utils import timezone
 from houses.functions import (
     generate_weekly_playlist_video,
@@ -207,17 +207,15 @@ class Command(BaseCommand):
 
             self.stdout.write("Posting to Instagram Story...")
             if not settings.INSTAGRAM_USER_ID:
-                self.stderr.write(self.style.ERROR("INSTAGRAM_USER_ID not set in .env"))
-                return
+                raise CommandError("INSTAGRAM_USER_ID not set in .env")
 
             cert_file = settings.OAUTH_LOCALHOST_CERT
             key_file = settings.OAUTH_LOCALHOST_KEY
             token_cache = cert_file.parent / "instagram_token.json"
             try:
                 token = get_instagram_token(cert_file, key_file, token_cache)
-            except Exception as exc:  # noqa: BLE001
-                self.stderr.write(self.style.ERROR(f"Failed to obtain Instagram token: {exc}"))
-                return
+            except Exception as exc:
+                raise CommandError(f"Failed to obtain Instagram token: {exc}") from exc
             user_id = settings.INSTAGRAM_USER_ID
             access_token = token.access_token
 
@@ -226,9 +224,10 @@ class Command(BaseCommand):
             video_bytes = story_filepath.read_bytes()
             try:
                 story_id = post_story(user_id, access_token, video_bytes, story_filename)
-            except Exception as exc:  # noqa: BLE001
-                self.stderr.write(self.style.ERROR(f"Failed to post Instagram Story: {exc}"))
-                return
+            except Exception as exc:
+                # An HTTP error names the full URL, token included.
+                reason = str(exc).replace(access_token, "***")
+                raise CommandError(f"Failed to post Instagram Story: {reason}") from exc
 
             playlist.instagram_story_id = story_id
             playlist.save(update_fields=["instagram_story_id"])

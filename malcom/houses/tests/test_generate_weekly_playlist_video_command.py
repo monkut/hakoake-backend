@@ -5,7 +5,8 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from django.core.management import call_command
+from commons.instagram_post import InstagramContainerError
+from django.core.management import CommandError, call_command
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
@@ -359,3 +360,44 @@ class TestGenerateWeeklyPlaylistVideoStoryFormat(TestCase):
         mock_post_story.assert_called_once()
         self.playlist.refresh_from_db()
         self.assertEqual(self.playlist.instagram_story_id, "new_story_id")
+
+    @patch("houses.management.commands.generate_weekly_playlist_video.post_story")
+    @patch("houses.management.commands.generate_weekly_playlist_video.get_instagram_token")
+    @patch("houses.management.commands.generate_weekly_playlist_video.generate_weekly_playlist_video_story")
+    def test_format_story_failure_fails_the_command(
+        self,
+        mock_story_gen: MagicMock,
+        mock_get_token: MagicMock,
+        mock_post_story: MagicMock,
+    ) -> None:
+        """AC of #185: a Story that is not posted must not look like a success."""
+        with tempfile.NamedTemporaryFile(suffix=".mp4") as tmp_video:
+            mock_story_gen.return_value = Path(tmp_video.name)
+            mock_get_token.return_value = MagicMock(access_token="tok")  # noqa: S106
+            mock_post_story.side_effect = InstagramContainerError("did not reach FINISHED")
+
+            with self.assertRaisesMessage(CommandError, "did not reach FINISHED"):
+                call_command("generate_weekly_playlist_video", str(self.playlist.id), format="story")
+
+        self.playlist.refresh_from_db()
+        self.assertEqual(self.playlist.instagram_story_id, "")
+
+    @patch("houses.management.commands.generate_weekly_playlist_video.post_story")
+    @patch("houses.management.commands.generate_weekly_playlist_video.get_instagram_token")
+    @patch("houses.management.commands.generate_weekly_playlist_video.generate_weekly_playlist_video_story")
+    def test_format_story_failure_hides_the_access_token(
+        self,
+        mock_story_gen: MagicMock,
+        mock_get_token: MagicMock,
+        mock_post_story: MagicMock,
+    ) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".mp4") as tmp_video:
+            mock_story_gen.return_value = Path(tmp_video.name)
+            mock_get_token.return_value = MagicMock(access_token="IGsecret")  # noqa: S106
+            mock_post_story.side_effect = RuntimeError("400 for url: https://x/media?a=1&access_token=IGsecret")
+
+            with self.assertRaises(CommandError) as cm:
+                call_command("generate_weekly_playlist_video", str(self.playlist.id), format="story")
+
+        self.assertIn("400 for url", str(cm.exception))
+        self.assertNotIn("IGsecret", str(cm.exception))

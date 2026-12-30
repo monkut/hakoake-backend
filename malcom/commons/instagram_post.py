@@ -35,6 +35,9 @@ INSTAGRAM_API_BASE = "https://graph.instagram.com/v22.0"
 # Container status polling
 CONTAINER_POLL_INTERVAL_SECONDS = 3
 CONTAINER_POLL_MAX_ATTEMPTS = 20  # 20 * 3s = 60s max wait per container
+# Instagram often needs more than a minute to process a Story video.
+STORY_POLL_INTERVAL_SECONDS = 15
+STORY_POLL_MAX_ATTEMPTS = 40  # 40 * 15s = 10 min max wait
 CONTAINER_STATUS_FINISHED = "FINISHED"
 CONTAINER_STATUS_IN_PROGRESS = "IN_PROGRESS"
 
@@ -82,23 +85,31 @@ def create_carousel_container(
     return creation_id
 
 
-def wait_for_container_finished(container_id: str, access_token: str) -> None:
+def wait_for_container_finished(
+    container_id: str,
+    access_token: str,
+    interval_seconds: int = CONTAINER_POLL_INTERVAL_SECONDS,
+    max_attempts: int = CONTAINER_POLL_MAX_ATTEMPTS,
+) -> None:
     """Poll a media container until status_code == FINISHED. Raises on ERROR or timeout."""
     url = f"{INSTAGRAM_API_BASE}/{container_id}"
-    params = {"fields": "status_code", "access_token": access_token}
-    for attempt in range(1, CONTAINER_POLL_MAX_ATTEMPTS + 1):
+    params = {"fields": "status_code,status", "access_token": access_token}
+    detail = ""
+    for attempt in range(1, max_attempts + 1):
         response = requests.get(url, params=params, timeout=30)
         response.raise_for_status()
-        status = response.json().get("status_code", "")
+        body = response.json()
+        status = body.get("status_code", "")
+        detail = body.get("status") or status
         if status == CONTAINER_STATUS_FINISHED:
             logger.debug(f"Container {container_id} FINISHED after {attempt} poll(s)")
             return
         if status and status != CONTAINER_STATUS_IN_PROGRESS:
-            raise InstagramContainerError(f"Container {container_id} failed with status_code={status!r}")
-        time.sleep(CONTAINER_POLL_INTERVAL_SECONDS)
+            raise InstagramContainerError(f"Container {container_id} failed with status_code={status!r}: {detail}")
+        time.sleep(interval_seconds)
     raise InstagramContainerError(
-        f"Container {container_id} did not reach FINISHED within "
-        f"{CONTAINER_POLL_MAX_ATTEMPTS * CONTAINER_POLL_INTERVAL_SECONDS}s"
+        f"Container {container_id} did not reach FINISHED within {max_attempts * interval_seconds}s "
+        f"(last status: {detail!r})"
     )
 
 
@@ -185,7 +196,7 @@ def post_story(user_id: str, access_token: str, video_bytes: bytes, filename: st
     """
     public_url = upload_to_public_image_host(video_bytes, filename)
     container_id = create_story_container(user_id, access_token, public_url)
-    wait_for_container_finished(container_id, access_token)
+    wait_for_container_finished(container_id, access_token, STORY_POLL_INTERVAL_SECONDS, STORY_POLL_MAX_ATTEMPTS)
     return publish_media(user_id, access_token, container_id)
 
 
