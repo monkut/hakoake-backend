@@ -24,6 +24,7 @@ from commons.design import (
     display_font,
     draw_corner_wordmark,
     draw_torn_edge,
+    fit_text,
     paper_grain,
     scale_to_fill,
     verify_cjk_font_available,
@@ -93,6 +94,38 @@ class TestLayoutHelpers(TestCase):
         font = body_font(120, bold=True)
         lines = wrap_text(draw, "Supercalifragilistic", font, max_width=50)
         self.assertGreaterEqual(len(lines), 1)
+
+    def test_wrap_text_breaks_japanese_without_spaces(self) -> None:
+        draw = ImageDraw.Draw(Image.new("RGB", (200, 200)))
+        font = display_font(40)
+        text = "友川カズキ「夢の総量」「一人ぼっちは絵描きになる」"
+        lines = wrap_text(draw, text, font, max_width=300)
+        self.assertEqual("".join(lines), text)
+        for line in lines:
+            self.assertLessEqual(draw.textlength(line, font=font), 300)
+            self.assertNotIn(line[0], "」、。ー")
+            self.assertNotEqual(line[-1], "「")
+
+    def test_fit_text_keeps_text_that_fits(self) -> None:
+        draw = ImageDraw.Draw(Image.new("RGB", (200, 200)))
+        font, lines = fit_text(draw, "With A Splash", display_font, size=96, min_size=40, max_width=752, max_lines=2)
+        self.assertEqual((font.size, lines), (96, ["With A Splash"]))
+
+    def test_fit_text_shrinks_a_name_before_breaking_it(self) -> None:
+        draw = ImageDraw.Draw(Image.new("RGB", (200, 200)))
+        name = "センチメンタル思春期"
+        font, lines = fit_text(draw, name, display_font, size=96, min_size=40, max_width=752, max_lines=2)
+        self.assertEqual(lines, [name])
+        self.assertLess(font.size, 96)
+        self.assertLessEqual(draw.textlength(name, font=font), 752)
+
+    def test_fit_text_marks_text_that_is_still_too_long(self) -> None:
+        draw = ImageDraw.Draw(Image.new("RGB", (200, 200)))
+        font, lines = fit_text(draw, "長い名前" * 30, display_font, size=60, min_size=40, max_width=400, max_lines=2)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[-1].endswith("…"))
+        for line in lines:
+            self.assertLessEqual(draw.textlength(line, font=font), 400)
 
     def test_paper_grain_returns_rgba_of_correct_size(self) -> None:
         grain = paper_grain((100, 100))

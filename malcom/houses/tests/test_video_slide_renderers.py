@@ -12,9 +12,10 @@ from datetime import date
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from commons.design import brand_wash_canvas
+from commons.design import SP_LG, brand_wash_canvas
+from commons.instagram_images import generate_playlist_cover, generate_qr_slide
 from django.test import TestCase
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from houses.functions import (
     render_shorts_closing_slide,
@@ -229,3 +230,61 @@ class TestBrandWashCanvasNoGrain(TestCase):
         self.assertEqual(a.size, (200, 200))
         self.assertEqual(a.mode, "RGB")
         self.assertEqual(list(a.getdata()), list(b.getdata()))
+
+
+LONG_NAME = "センチメンタル思春期と長い名前の楽団オーケストラ"
+LONG_TITLE = "友川カズキ「夢の総量」「一人ぼっちは絵描きになる」LIVE AT APIA40, 2020.7.24 " * 2
+
+
+class TestTextStaysInsideTheSlide(TestCase):
+    """AC of #187: whatever the length, every text is drawn inside the picture."""
+
+    def setUp(self) -> None:
+        self.outside: list[str] = []
+        original = ImageDraw.ImageDraw.text
+
+        def text(draw: ImageDraw.ImageDraw, xy: tuple[int, int], text: str, *args: object, **kwargs: object) -> None:
+            box = draw.textbbox(xy, text, font=kwargs["font"], anchor=kwargs.get("anchor"))
+            if box[0] < SP_LG // 2 or box[2] > draw.im.size[0] - SP_LG // 2:
+                self.outside.append(text)
+            original(draw, xy, text, *args, **kwargs)
+
+        patcher = patch.object(ImageDraw.ImageDraw, "text", text)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_shorts_and_story(self) -> None:
+        row = (1, LONG_NAME, True, None, LONG_NAME, "5th Jan")
+        render_shorts_intro_slide(title_label="WEEK / JAN 4", lineup=[row] * 5)
+        render_shorts_performer_slide(
+            position=1,
+            performer=_stub_performer(LONG_NAME, "senchimentarushishunki" * 4),
+            song_title=LONG_TITLE,
+            venue_name=LONG_NAME * 2,
+            performance_date=date(2027, 1, 9),
+            artist_url="https://example.com/artist",
+        )
+        self.assertEqual(self.outside, [])
+
+    def test_wide_video(self) -> None:
+        render_video_intro_slide(title_label="WEEK / JAN 4", lineup=[(i, LONG_NAME, True) for i in range(1, 6)])
+        render_video_performer_slide(
+            position=1,
+            performer=_stub_performer(LONG_NAME, "senchimentarushishunki" * 4),
+            song_title=LONG_TITLE,
+            venue_name=LONG_NAME * 2,
+            performance_date=date(2027, 1, 9),
+            artist_url="https://example.com/artist",
+            venue_url="https://example.com/venue",
+        )
+        self.assertEqual(self.outside, [])
+
+    def test_carousel(self) -> None:
+        generate_qr_slide("https://example.com", 1, LONG_NAME, LONG_NAME * 2, LONG_TITLE, date(2027, 1, 9))
+        generate_playlist_cover("", "WEEK / JAN 4", [(1, LONG_NAME), (2, "With A Splash")])
+        self.assertEqual(self.outside, [])
+
+    def test_name_with_spaces_is_not_shortened_in_the_second_column(self) -> None:
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as mock_text:
+            render_video_intro_slide(title_label="W", lineup=[(1, "a", False), (2, "With A Splash", False)])
+        self.assertIn("With A Splash", [call.args[2] for call in mock_text.call_args_list])

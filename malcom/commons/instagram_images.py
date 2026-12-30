@@ -37,13 +37,14 @@ from commons.design import (
     SP_XS,
     apply_paper_grain,
     body_font,
+    bold_body_font,
     build_qr_code,
     display_font,
     draw_corner_wordmark,
     draw_torn_edge,
+    fit_text,
     load_brand_background,
     scale_to_fill,
-    wrap_text,
 )
 
 if TYPE_CHECKING:
@@ -217,7 +218,6 @@ def generate_playlist_cover(
     line_h = max(72, min(line_h, 110))
 
     num_font = display_font(int(line_h * 0.9))
-    name_font = display_font(int(line_h * 0.55))
     name_x = SP_LG + 180
 
     for i, (pos, name) in enumerate(visible):
@@ -230,11 +230,12 @@ def generate_playlist_cover(
             fill=FLYER_RED,
             anchor="lm",
         )
-        # Performer name in cream — wrap if too long
+        # Performer name in cream — smaller if too long
         max_name_w = IMG_W - name_x - SP_LG
-        lines = wrap_text(draw, name, name_font, max_name_w)
-        if lines:
-            draw.text((name_x, y + line_h // 2), lines[0], font=name_font, fill=AGED_CREAM, anchor="lm")
+        name_font, lines = fit_text(
+            draw, name, display_font, size=int(line_h * 0.55), min_size=24, max_width=max_name_w
+        )
+        draw.text((name_x, y + line_h // 2), lines[0], font=name_font, fill=AGED_CREAM, anchor="lm")
 
     if len(entries) > max_visible:
         more_font = body_font(24, bold=True)
@@ -315,23 +316,26 @@ def generate_performer_card(
     # --- Performer name ---
     name_x = SP_LG + 200
     text_top = photo_h + SP_LG
-    name_font = display_font(64)
-    name_lines = wrap_text(draw, performer.name, name_font, IMG_W - name_x - SP_LG)
+    max_w = IMG_W - name_x - SP_LG
+    name_font, name_lines = fit_text(
+        draw, performer.name, display_font, size=64, min_size=36, max_width=max_w, max_lines=2
+    )
     y = text_top
-    for line in name_lines[:2]:
+    for line in name_lines:
         draw.text((name_x, y), line, font=name_font, fill=AGED_CREAM, anchor="lt")
         y += 70
 
     # Romaji subtitle (only if it adds new info)
     if performer.name_romaji and performer.name_romaji.lower() != performer.name.lower():
-        romaji_font = body_font(26)
-        draw.text((name_x, y), performer.name_romaji, font=romaji_font, fill=INK_GRAY, anchor="lt")
+        romaji_font, romaji_lines = fit_text(
+            draw, performer.name_romaji, body_font, size=26, min_size=18, max_width=max_w
+        )
+        draw.text((name_x, y), romaji_lines[0], font=romaji_font, fill=INK_GRAY, anchor="lt")
         y += 36
 
     # --- Venue / date metadata ---
     y += SP_XS
     detail_font = body_font(24, bold=True)
-    sub_font = body_font(22)
     rendered = 0
     for sched in schedules[:2]:
         if y > IMG_H - SP_LG:
@@ -340,7 +344,8 @@ def generate_performer_card(
         venue = sched.live_house.name
         draw.text((name_x, y), date_str.upper(), font=detail_font, fill=FLYER_RED, anchor="lt")
         y += 30
-        draw.text((name_x, y), venue, font=sub_font, fill=AGED_CREAM, anchor="lt")
+        sub_font, venue_lines = fit_text(draw, venue, body_font, size=22, min_size=16, max_width=max_w)
+        draw.text((name_x, y), venue_lines[0], font=sub_font, fill=AGED_CREAM, anchor="lt")
         y += 32
         rendered += 1
 
@@ -396,16 +401,17 @@ def generate_qr_slide(
     draw.text((rail_x, SP_LG + 32), f"{position:02d}", font=numeral_font, fill=FLYER_RED, anchor="lt")
 
     # Performer name (display serif)
-    name_font = display_font(58)
     name_y = SP_LG + 240
-    name_lines = wrap_text(draw, performer_name, name_font, rail_w)
-    for line in name_lines[:2]:
+    name_font, name_lines = fit_text(
+        draw, performer_name, display_font, size=58, min_size=32, max_width=rail_w, max_lines=2
+    )
+    for line in name_lines:
         draw.text((rail_x, name_y), line, font=name_font, fill=AGED_CREAM, anchor="lt")
         name_y += 64
 
     # Venue + date metadata
-    meta_font = body_font(24, bold=True)
-    draw.text((rail_x, name_y + SP_SM), venue_name, font=meta_font, fill=AGED_CREAM, anchor="lt")
+    meta_font, venue_lines = fit_text(draw, venue_name, bold_body_font, size=24, min_size=16, max_width=rail_w)
+    draw.text((rail_x, name_y + SP_SM), venue_lines[0], font=meta_font, fill=AGED_CREAM, anchor="lt")
     name_y += SP_SM + 32
 
     date_font = body_font(22, bold=True)
@@ -420,8 +426,10 @@ def generate_qr_slide(
 
     # Event name (optional, smaller, secondary)
     if event_name:
-        event_font = body_font(20)
-        for line in wrap_text(draw, event_name, event_font, rail_w)[:2]:
+        event_font, event_lines = fit_text(
+            draw, event_name, body_font, size=20, min_size=16, max_width=rail_w, max_lines=2
+        )
+        for line in event_lines:
             draw.text((rail_x, name_y), line, font=event_font, fill=INK_GRAY, anchor="lt")
             name_y += 26
 
@@ -504,19 +512,18 @@ def generate_combined_flyer_qr_slide(
 
     # Caption inside the card under the QR
     cap_top = qr_y + qr_size + SP_XS
-    name_font = body_font(22, bold=True)
-    venue_font = body_font(18)
     date_font = body_font(20, bold=True)
 
-    # Performer name (truncated to fit)
-    name_lines = wrap_text(draw, performer_name, name_font, card_w - 2 * SP_MD)
-    name_text = name_lines[0] if name_lines else performer_name
-    draw.text((card_x + card_w // 2, cap_top), name_text, font=name_font, fill=PAPER_BLACK, anchor="mt")
+    # Performer name and venue (smaller if too long)
+    cap_w = card_w - 2 * SP_MD
+    name_font, name_lines = fit_text(draw, performer_name, bold_body_font, size=22, min_size=14, max_width=cap_w)
+    venue_font, venue_lines = fit_text(draw, venue_name, body_font, size=18, min_size=12, max_width=cap_w)
+    draw.text((card_x + card_w // 2, cap_top), name_lines[0], font=name_font, fill=PAPER_BLACK, anchor="mt")
     cap_top += 26
 
     draw.text(
         (card_x + card_w // 2, cap_top),
-        venue_name,
+        venue_lines[0],
         font=venue_font,
         fill=INK_GRAY,
         anchor="mt",
