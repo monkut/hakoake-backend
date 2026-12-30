@@ -1,4 +1,5 @@
 import logging
+import re
 
 from commons.youtube_search import search_and_create_performer_songs
 from django.contrib import messages
@@ -12,6 +13,8 @@ from django.utils import timezone
 from .models import PerformerSocialLink
 
 logger = logging.getLogger(__name__)
+
+CHANNEL_URL_PATTERN = re.compile(r"youtube\.com/channel/(UC[\w-]+)")
 
 
 def _get_unverified_links() -> QuerySet[PerformerSocialLink]:
@@ -71,6 +74,8 @@ def _handle_verify(request: HttpRequest, link: PerformerSocialLink, current_inde
     new_url = request.POST.get("platform_url", "").strip()
     if new_url:
         link.url = new_url
+        if channel := CHANNEL_URL_PATTERN.search(new_url):
+            link.platform_id = channel.group(1)
     link.is_label = request.POST.get("is_label") == "on"
     link.verified_datetime = timezone.now()
     link.save()
