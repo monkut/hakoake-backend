@@ -127,7 +127,8 @@ All commands must be run from the `malcom/` directory: `cd malcom && uv run pyth
 
 | Command | Purpose | Key Options |
 |---------|---------|-------------|
-| `create_weekly_playlist` | Create YouTube playlist for week | `<target_week>` (YYYY-MM-DD Monday), `--top-n`, `--dry-run` |
+| `create_weekly_playlist` | Create YouTube playlist for week | `<target_week>` (YYYY-MM-DD Monday), `--top-n`, `--exclude <performer>`, `--dry-run` |
+| `swap_playlist_performer` | Swap a performer out of a week's playlist before it is created | `<performer>`, `[target_week]` (default: next week), `--dry-run` |
 | `create_monthly_playlist` | Create YouTube playlist for month | `<target_month>` (YYYY-MM), `--top-n`, `--dry-run` |
 | `list_weekly_playlist` | Show weekly playlist entries | `<target_week>` |
 | `list_monthly_playlist` | Show monthly playlist entries | `<target_month>` |

@@ -78,6 +78,13 @@ class Command(BaseCommand):
             action="store_true",
             help="Perform a dry run without creating playlist or updating weights",
         )
+        parser.add_argument(
+            "--exclude",
+            action="append",
+            default=[],
+            metavar="PERFORMER",
+            help="Name of a performer to leave out; can be given more than once",
+        )
 
     def _reverify_legacy_song_durations(
         self,
@@ -226,6 +233,7 @@ class Command(BaseCommand):
                 performance_schedules__performance_date__gte=week_start,
                 performance_schedules__performance_date__lt=week_end,
             )
+            .exclude(name__in=options["exclude"])
             .annotate(
                 earliest_performance_date=Min(
                     "performance_schedules__performance_date",
