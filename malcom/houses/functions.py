@@ -1,5 +1,6 @@
 import asyncio
 import datetime as dt
+import functools
 import json
 import logging
 import random
@@ -16,28 +17,36 @@ import ollama
 from aiohttp import WSServerHandshakeError
 from commons.design import (
     AGED_CREAM,
-    AGED_CREAM_PANEL,
+    ASH,
     FLYER_RED,
     INK_GRAY,
     PAPER_BLACK,
+    PAPER_CORE,
+    PHOTO_FOCUS_Y,
     SP_LG,
     SP_MD,
     SP_SM,
     SP_XL,
+    SP_XS,
     VIDEO_SHORTS,
     VIDEO_WIDESCREEN,
-    apply_paper_grain,
-    body_font,
     bold_body_font,
     brand_wash_canvas,
     build_qr_code,
+    crowd_halftone,
     display_font,
+    draw_block,
     draw_corner_wordmark,
-    draw_torn_edge,
+    draw_text,
+    fit_block,
     fit_text,
-    load_brand_background,
+    label_font,
+    label_font_for,
+    paste_qr_card,
+    paste_sheet,
+    qr_size_in_card,
     scale_to_fill,
-    wrap_text,
+    torn_offsets,
 )
 from commons.functions import get_month_end
 from commons.instagram_images import _load_performer_image
@@ -45,7 +54,14 @@ from django.conf import settings
 from django.core import management
 from django.db.models import Count
 from django.utils import timezone
-from moviepy import AudioFileClip, CompositeAudioClip, ImageClip, concatenate_audioclips, concatenate_videoclips
+from moviepy import (
+    AudioFileClip,
+    CompositeAudioClip,
+    ImageClip,
+    VideoClip,
+    concatenate_audioclips,
+    concatenate_videoclips,
+)
 from moviepy.audio import fx as afx
 from performers.models import Performer, PerformerSocialLink, PerformerSong
 from PIL import Image, ImageDraw
@@ -431,49 +447,46 @@ def apply_robotic_effects_to_audio(audio_path: Path) -> None:
     robotic_audio.export(str(audio_path), format="mp3", bitrate=settings.EDGE_TTS_BITRATE)
 
 
-def create_rgb_shift_effect(clip: ImageClip, shift_amount: int = 5) -> ImageClip:
-    """Apply RGB channel shift effect for a glitch look."""
-
-    def rgb_shift(get_frame, t):  # noqa: ANN001, ANN202
-        """Shift RGB channels to create chromatic aberration effect."""
-        frame = get_frame(t)
-        shifted = frame.copy()
-
-        # Shift red channel right
-        shifted[:, shift_amount:, 0] = frame[:, :-shift_amount, 0]
-        # Shift blue channel left
-        shifted[:, :-shift_amount, 2] = frame[:, shift_amount:, 2]
-
-        return shifted
-
-    return clip.transform(rgb_shift)
+# --- Slide motion ---
+# A slide is pasted over the one before it, from the top down with a torn edge. After that
+# only the ink specks in its big type change, so QR codes and small text stand still.
+SLIDE_PRINTINGS = 3
+SLIDE_PRINTING_SECONDS = 0.4
+SLIDE_PASTE_SECONDS = 0.45
+SLIDE_PAUSE_SECONDS = 0.1  # between two slides of the wide video
+_SLIDE_TORN_FIBRE = 9
 
 
-def create_scanlines_effect(clip: ImageClip, line_height: int = 4, intensity: float = 0.3) -> ImageClip:
-    """Add horizontal scanline effect."""
-
-    def add_scanlines(get_frame, t):  # noqa: ANN001, ANN202
-        """Add horizontal scanlines to the frame."""
-        frame = get_frame(t).copy()
-        h, _w = frame.shape[:2]
-
-        # Create scanline mask
-        for y in range(0, h, line_height):
-            frame[y : y + 2] = frame[y : y + 2] * (1 - intensity)
-
-        return frame
-
-    return clip.transform(add_scanlines)
+def _save_printings(render: Callable[..., Image.Image], path: Path) -> list[Path]:
+    """Render a slide once per printing and save each one beside path. Returns their paths."""
+    paths = [path.with_stem(f"{path.stem}_{printing}") for printing in range(SLIDE_PRINTINGS)]
+    for printing, printing_path in enumerate(paths):
+        render(printing=printing).save(printing_path, compress_level=1)
+    return paths
 
 
-def create_glitch_transition(last_frame_path: Path, duration: float = 0.1) -> ImageClip:
-    """Create a short glitch transition clip using the last frame of previous slide."""
-    base_clip = ImageClip(str(last_frame_path)).with_duration(duration)
+def _slide_clip(printings: list[Path], duration: float, previous: Path | None = None) -> VideoClip:
+    """Make the clip of a slide: pasted over the previous slide, then held with its type alive."""
 
-    glitched = create_rgb_shift_effect(base_clip, shift_amount=8)
-    glitched = create_scanlines_effect(glitched, line_height=3, intensity=0.4)
+    @functools.lru_cache(maxsize=len(printings) + 1)
+    def load(path: Path) -> np.ndarray:
+        return np.asarray(Image.open(path).convert("RGB"))
 
-    return glitched
+    height, width = load(printings[0]).shape[:2]
+    rows = np.arange(height)[:, None]
+    edge = torn_offsets(width, seed=1)[None, :]
+    reach = np.abs(edge).max() + _SLIDE_TORN_FIBRE
+
+    def frame(t: float) -> np.ndarray:
+        slide = load(printings[int(t / SLIDE_PRINTING_SECONDS) % len(printings)])
+        if previous is None or t >= SLIDE_PASTE_SECONDS:
+            return slide
+        progress = 1 - (1 - t / SLIDE_PASTE_SECONDS) ** 3
+        front = progress * (height + 2 * reach) - reach + edge
+        pasted = np.where((rows < front)[..., None], slide, np.asarray(PAPER_CORE, dtype=np.uint8))
+        return np.where((rows < front + _SLIDE_TORN_FIBRE)[..., None], pasted, load(previous))
+
+    return VideoClip(frame_function=frame, duration=duration)
 
 
 def _generate_introduction_text(  # noqa: C901, PLR0912, PLR0915
@@ -623,67 +636,126 @@ def generate_weekly_playlist_introduction_text(playlist: WeeklyPlaylist) -> tupl
     )
 
 
+# --- Slides ---
+# All slides are built alike: a sheet of paper on a dark wall. The opening and closing
+# sheets are vermilion, an artist's sheet is cream with the name as large as it goes.
+# "printing" picks the ink specks in the big type. The videos alternate between a few
+# printings of a slide, so that the type looks alive while everything else stands still.
+
+# Text margin inside the wide video, and the right edge of its sheets.
+_WIDE_X = SP_XL
+_WIDE_INTRO_SHEET_W = 800
+_WIDE_SHEET_W = 1290
+_WIDE_SINGLE_COLUMN_MAX = 7
+
+# Shorts and Stories put their own controls over the top and bottom of the picture.
+_SHORTS_SHEET_TOP = 176
+_SHORTS_SHEET_BOTTOM = 1190
+_SHORTS_TEXT_W = VIDEO_SHORTS[0] - 2 * SP_LG
+
+
+def _print_crowd(canvas: Image.Image, box: tuple[int, int, int, int]) -> None:
+    """Print the live-house photo in black halftone on a vermilion sheet."""
+    left, top, right, bottom = box
+    ink = crowd_halftone((right - left, bottom - top))
+    if ink:
+        canvas.paste(PAPER_BLACK, (left, top), ink)
+
+
+def _draw_lineup_rows(  # noqa: PLR0913
+    canvas: Image.Image,
+    rows: list[tuple[int, str, Path | None, str]],
+    box: tuple[int, int, int, int],
+    *,
+    row_h: int,
+    max_name_size: int,
+) -> None:
+    """Draw numbered names with a rule above each: number | name over its details | photo.
+
+    All names share one size, so that nobody looks more important than the others.
+    rows: (position, name, image_path, details)
+    """
+    draw = ImageDraw.Draw(canvas)
+    left, top, right, _ = box
+    num_font = label_font(min(int(row_h * 0.62), 150))
+    name_x = left + int(max(draw.textlength(f"{pos:02d}", font=num_font) for pos, *_ in rows)) + SP_MD
+    thumb_size = min(row_h - SP_MD, 190)
+    has_details = any(details for *_, details in rows)
+    thumbs = [_load_thumb(image_path, thumb_size) for _, _, image_path, _ in rows]
+    widths = [right - name_x - (thumb_size + SP_MD if thumb else 0) for thumb in thumbs]
+    size = min(int(row_h * (0.46 if has_details else 0.62)), max_name_size)
+    min_size = min(size, SHORTS_MIN_NAME_FONT_SIZE)
+    while size > min_size and any(
+        draw.textlength(name, font=display_font(size)) > width
+        for (_, name, *_), width in zip(rows, widths, strict=True)
+    ):
+        size -= 2
+
+    for index, ((pos, name, _, details), thumb, width) in enumerate(zip(rows, thumbs, widths, strict=True)):
+        y = top + index * row_h
+        middle = y + row_h // 2
+        draw.rectangle((left, y, right, y + 1), fill=INK_GRAY)
+        draw.text((left, middle), f"{pos:02d}", font=num_font, fill=FLYER_RED, anchor="lm")
+        font, lines = fit_text(draw, name, display_font, size=size, min_size=size, max_width=width)
+        name_middle = middle - int(row_h * 0.17) if has_details else middle
+        draw.text((name_x, name_middle), lines[0], font=font, fill=AGED_CREAM, anchor="lm")
+        if details:
+            meta_size = max(26, min(int(row_h * 0.23), 44))
+            meta_font, meta_lines = fit_text(
+                draw, details, label_font_for(details), size=meta_size, min_size=24, max_width=width
+            )
+            draw.text((name_x, middle + int(row_h * 0.3)), meta_lines[0], font=meta_font, fill=ASH, anchor="lm")
+        if thumb:
+            canvas.paste(thumb, (right - thumb_size, middle - thumb_size // 2))
+
+
+def _load_thumb(image_path: Path | None, size: int) -> Image.Image | None:
+    """Load a photo as a square thumbnail, or None if there is none that can be read."""
+    if not image_path or not image_path.exists():
+        return None
+    try:
+        return scale_to_fill(Image.open(image_path).convert("RGB"), (size, size), focus_y=PHOTO_FOCUS_Y)
+    except (OSError, ValueError):
+        logger.warning(f"Could not read performer image {image_path}")
+        return None
+
+
 def render_video_intro_slide(
     title_label: str,
     lineup: list[tuple[int, str, bool]],
+    *,
+    printing: int = 0,
 ) -> Image.Image:
     """Render the opening slide of a playlist video.
 
-    Layout:
-      - Editorial header in display serif (HK0-AK3 / TOKYO LIVE HOUSES + period)
-      - Two-column numbered lineup with vermillion numerals + cream names
-      - Spotlighted performers get a small ★ marker after the name
+    A vermilion sheet with the period on the left, the numbered lineup on the right.
+    Long lineups take two columns. Spotlighted performers get a ★ after the name.
     """
     canvas = brand_wash_canvas(VIDEO_WIDESCREEN)
-    draw = ImageDraw.Draw(canvas)
     video_w, video_h = VIDEO_WIDESCREEN
+    paste_sheet(canvas, (0, 0, _WIDE_INTRO_SHEET_W, video_h), FLYER_RED, torn="right", seed=1)
+    _print_crowd(canvas, (0, 560, _WIDE_INTRO_SHEET_W - SP_LG, video_h))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((_WIDE_X, SP_XL), "HK0-AK3 // TOKYO LIVE HOUSES", font=label_font(44), fill=PAPER_BLACK, anchor="ls")
+    title = fit_block(draw, title_label, max_width=_WIDE_INTRO_SHEET_W - _WIDE_X - SP_XL, max_height=400, max_lines=2)
+    draw_block(canvas, title, (_WIDE_X, 160), PAPER_BLACK, seed=printing)
 
-    # --- Header ---
-    label_font = body_font(28, bold=True)
-    draw.text((SP_XL, SP_LG), "HK0-AK3 // TOKYO LIVE HOUSES", font=label_font, fill=INK_GRAY)
-
-    title_font = display_font(96)
-    draw.text((SP_XL, SP_LG + 48), title_label, font=title_font, fill=AGED_CREAM)
-
-    # --- Two-column lineup ---
-    col_top = 280
-    col_bottom = video_h - 120
-    col_h = col_bottom - col_top
-    half = (len(lineup) + 1) // 2 if lineup else 0
-    columns = (lineup[:half], lineup[half:]) if lineup else ([], [])
-    col_x_positions = (SP_XL, video_w // 2 + SP_LG)
-
-    for col_idx, col_entries in enumerate(columns):
-        if not col_entries:
-            continue
-        col_x = col_x_positions[col_idx]
-        line_h = col_h // max(len(col_entries), 1)
-        line_h = max(70, min(line_h, 110))
-        num_font = display_font(int(line_h * 0.85))
-        max_name_w = (video_w // 2 if col_idx == 0 else video_w) - col_x - SP_LG - 140
-
-        for i, (pos, name, spotlight) in enumerate(col_entries):
-            y = col_top + i * line_h
-            draw.text(
-                (col_x, y + line_h // 2),
-                f"{pos:02d}",
-                font=num_font,
-                fill=FLYER_RED,
-                anchor="lm",
-            )
-            display_name = name + (" ★" if spotlight else "")
-            name_font, lines = fit_text(
-                draw, display_name, display_font, size=int(line_h * 0.5), min_size=24, max_width=max_name_w
-            )
-            draw.text((col_x + 130, y + line_h // 2), lines[0], font=name_font, fill=AGED_CREAM, anchor="lm")
-
-    # --- Corner wordmark ---
-    draw_corner_wordmark(draw, (SP_XL, video_h - SP_LG), anchor="lb", color=INK_GRAY, size=20)
-
+    rows = [(pos, name + (" ★" if spotlight else ""), None, "") for pos, name, spotlight in lineup]
+    left, right = _WIDE_INTRO_SHEET_W + SP_LG, video_w - SP_XL
+    if len(rows) <= _WIDE_SINGLE_COLUMN_MAX:
+        columns = [(rows, left, right)] if rows else []
+    else:
+        half = (len(rows) + 1) // 2
+        column_w = (right - left - SP_LG) // 2
+        columns = [(rows[:half], left, left + column_w), (rows[half:], right - column_w, right)]
+    for column, x0, x1 in columns:
+        row_h = min((video_h - 2 * SP_LG) // len(columns[0][0]), 190)
+        top = (video_h - row_h * len(columns[0][0])) // 2
+        _draw_lineup_rows(canvas, column, (x0, top, x1, video_h), row_h=row_h, max_name_size=110)
     return canvas
 
 
-def render_video_performer_slide(  # noqa: C901, PLR0913, PLR0915
+def render_video_performer_slide(
     position: int,
     performer: Performer,
     song_title: str,
@@ -691,188 +763,150 @@ def render_video_performer_slide(  # noqa: C901, PLR0913, PLR0915
     performance_date: dt.date | None,
     artist_url: str | None,
     venue_url: str | None,
+    *,
+    printing: int = 0,
 ) -> Image.Image:
     """Render a single performer slide for the playlist video.
 
-    Layout:
-      - Left column (~58%): oversized vermillion position numeral, performer
-        name in display serif, romaji subtitle, song title, venue/date metadata
-      - Right column: up to two cream QR cards (artist + venue) stacked,
-        each labeled in cream
+    A cream sheet on the left: number and label, the name as large as it goes, then
+    date, venue and song. A performer photo takes the upper half of the sheet. On the
+    right, up to two QR cards (artist and venue).
     """
     canvas = brand_wash_canvas(VIDEO_WIDESCREEN)
-    draw = ImageDraw.Draw(canvas)
     video_w, video_h = VIDEO_WIDESCREEN
+    seed = position * 10 + printing
+    text_w = _WIDE_SHEET_W - _WIDE_X - SP_XL
+    paste_sheet(canvas, (0, 0, _WIDE_SHEET_W, video_h), AGED_CREAM, torn="right", seed=position)
 
-    rail_x = SP_XL
-    rail_w = int(video_w * 0.52)
+    photo = _load_performer_image(performer)
+    name_top = 330
+    if photo:
+        name_top = 610
+        photo_box = (640, 0, _WIDE_SHEET_W - SP_LG, name_top - SP_MD)
+        photo = scale_to_fill(photo, (photo_box[2] - photo_box[0], photo_box[3]), focus_y=PHOTO_FOCUS_Y)
+        paste_sheet(canvas, photo_box, photo, torn="left right bottom", seed=position + 40)
+    draw = ImageDraw.Draw(canvas)
+    draw.text((_WIDE_X, SP_LG), "PERFORMER // NOW PLAYING", font=label_font(44), fill=PAPER_BLACK, anchor="lt")
+    draw.text((_WIDE_X, 290), f"{position:02d}", font=label_font(260), fill=FLYER_RED, anchor="ls")
 
-    # --- Section label ---
-    label_font = body_font(26, bold=True)
-    draw.text((rail_x, SP_LG), "PERFORMER // NOW PLAYING", font=label_font, fill=INK_GRAY)
-
-    # --- Position numeral ---
-    numeral_font = display_font(260)
-    draw.text((rail_x, SP_LG + 40), f"{position:02d}", font=numeral_font, fill=FLYER_RED, anchor="lt")
-
-    # --- Performer name (display serif) ---
-    name_y = SP_LG + 320
-    name_font, name_lines = fit_text(
-        draw, performer.name, display_font, size=80, min_size=40, max_width=rail_w, max_lines=2
-    )
-    for line in name_lines:
-        draw.text((rail_x, name_y), line, font=name_font, fill=AGED_CREAM, anchor="lt")
-        name_y += 88
-
-    if performer.name_romaji and performer.name_romaji.lower() != performer.name.lower():
-        romaji_font, romaji_lines = fit_text(
-            draw, performer.name_romaji, body_font, size=34, min_size=20, max_width=rail_w
-        )
-        draw.text((rail_x, name_y), romaji_lines[0], font=romaji_font, fill=INK_GRAY, anchor="lt")
-        name_y += 44
-
-    # --- Song title ---
-    if song_title:
-        song_font, song_lines = fit_text(
-            draw, f'"{song_title}"', body_font, size=28, min_size=20, max_width=rail_w, max_lines=2
-        )
-        name_y += SP_SM
-        for line in song_lines:
-            draw.text((rail_x, name_y), line, font=song_font, fill=AGED_CREAM, anchor="lt")
-            name_y += 36
-
-    # --- Venue + date ---
-    if venue_name or performance_date:
-        meta_top = name_y + SP_SM
-        date_font = body_font(28, bold=True)
-        if performance_date:
-            draw.text(
-                (rail_x, meta_top),
-                performance_date.strftime("%a %b %d, %Y").upper(),
-                font=date_font,
-                fill=FLYER_RED,
-                anchor="lt",
-            )
-            meta_top += 38
+    # --- Date, venue and song, from the bottom of the sheet ---
+    meta_top = video_h - 236 if photo else video_h - 262
+    y = meta_top
+    if performance_date:
+        text = performance_date.strftime("%a %b %d, %Y").upper()
+        draw.text((_WIDE_X, y), text, font=label_font(84), fill=FLYER_RED, anchor="lt")
+        venue_x = _WIDE_X + int(draw.textlength(text, font=label_font(84))) + SP_LG
         if venue_name:
-            venue_font, venue_lines = fit_text(draw, venue_name, bold_body_font, size=28, min_size=20, max_width=rail_w)
-            draw.text((rail_x, meta_top), venue_lines[0], font=venue_font, fill=AGED_CREAM, anchor="lt")
-
-    # --- Right-column QR cards ---
-    qr_targets: list[tuple[str, str]] = []
-    if artist_url:
-        qr_targets.append((artist_url, "ARTIST"))
-    if venue_url:
-        qr_targets.append((venue_url, "VENUE"))
-
-    if qr_targets:
-        card_size = 360 if len(qr_targets) > 1 else 460
-        gap = SP_LG
-        total_h = len(qr_targets) * card_size + (len(qr_targets) - 1) * gap
-        start_y = (video_h - total_h) // 2
-        card_x = video_w - card_size - SP_XL
-        canvas_rgba = canvas.convert("RGBA")
-        for idx in range(len(qr_targets)):
-            card_y = start_y + idx * (card_size + gap)
-            panel = Image.new("RGBA", (card_size, card_size), AGED_CREAM_PANEL)
-            canvas_rgba.alpha_composite(panel, (card_x, card_y))
-        canvas = canvas_rgba.convert("RGB")
-        draw = ImageDraw.Draw(canvas)
-
-        for idx, (url, label) in enumerate(qr_targets):
-            card_y = start_y + idx * (card_size + gap)
-            inner = card_size - 2 * SP_MD - 36  # reserve room for label below
-            qr_img = build_qr_code(url, inner)
-            qr_offset = card_x + (card_size - inner) // 2
-            canvas.paste(qr_img, (qr_offset, card_y + SP_MD))
-
-            label_font = body_font(22, bold=True)
-            draw.text(
-                (card_x + card_size // 2, card_y + card_size - SP_MD),
-                label,
-                font=label_font,
+            draw_text(
+                draw,
+                (venue_x, y),
+                venue_name,
+                label_font_for(venue_name),
+                size=58,
+                min_size=30,
+                max_width=_WIDE_X + text_w - venue_x,
+                max_lines=2,
                 fill=PAPER_BLACK,
-                anchor="mb",
             )
+    elif venue_name:
+        draw_text(
+            draw,
+            (_WIDE_X, y),
+            venue_name,
+            label_font_for(venue_name),
+            size=58,
+            min_size=30,
+            max_width=text_w,
+            fill=PAPER_BLACK,
+        )
+    if song_title:
+        draw_text(
+            draw,
+            (_WIDE_X, y + 104),
+            f'"{song_title}"',
+            bold_body_font,
+            size=34,
+            min_size=26,
+            max_width=text_w,
+            max_lines=2,
+            fill=INK_GRAY,
+        )
 
-    # --- Corner wordmark ---
-    draw_corner_wordmark(draw, (SP_XL, video_h - SP_LG), anchor="lb", color=INK_GRAY, size=20)
+    # --- Name and romaji fill the space in between ---
+    has_romaji = performer.name_romaji and performer.name_romaji.lower() != performer.name.lower()
+    name_h = meta_top - name_top - SP_LG - (56 if has_romaji else 0)
+    block = fit_block(draw, performer.name, max_width=text_w, max_height=name_h, min_size=44)
+    draw_block(canvas, block, (_WIDE_X, name_top), PAPER_BLACK, seed=seed)
+    if has_romaji:
+        draw_text(
+            draw,
+            (_WIDE_X, name_top + block.height + SP_MD),
+            performer.name_romaji,
+            label_font,
+            size=48,
+            min_size=30,
+            max_width=text_w,
+            fill=INK_GRAY,
+        )
 
+    # --- QR cards ---
+    qr_targets = [(url, label) for url, label in ((artist_url, "ARTIST"), (venue_url, "VENUE")) if url]
+    card_size = 360 if len(qr_targets) > 1 else 460
+    total_h = len(qr_targets) * card_size + (len(qr_targets) - 1) * SP_LG
+    for idx, (url, label) in enumerate(qr_targets):
+        card = (video_w - card_size - SP_XL, (video_h - total_h) // 2 + idx * (card_size + SP_LG))
+        paste_qr_card(canvas, build_qr_code(url, qr_size_in_card(card_size)), card, card_size, label)
+    draw_corner_wordmark(draw, (video_w - SP_XL, video_h - SP_LG), anchor="rb")
     return canvas
 
 
-def render_video_closing_slide(closing_text: str, channel_url: str) -> Image.Image:
+def render_video_closing_slide(closing_text: str, channel_url: str, *, printing: int = 0) -> Image.Image:
     """Render the closing slide of the playlist video.
 
-    Layout:
-      - Editorial header
-      - Big display-serif closing message
-      - Centered cream QR card with the YouTube channel link
+    A vermilion sheet across the upper part with the closing message, and the QR card of
+    the YouTube channel centered below.
     """
     canvas = brand_wash_canvas(VIDEO_WIDESCREEN)
-    draw = ImageDraw.Draw(canvas)
     video_w, video_h = VIDEO_WIDESCREEN
+    sheet_h = 700
+    paste_sheet(canvas, (0, 0, video_w, sheet_h), FLYER_RED, torn="bottom", seed=2)
+    _print_crowd(canvas, (0, 330, video_w, sheet_h - SP_LG))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((_WIDE_X, SP_XL), "HK0-AK3 // SUBSCRIBE", font=label_font(44), fill=PAPER_BLACK, anchor="ls")
 
-    # --- Header ---
-    label_font = body_font(28, bold=True)
-    draw.text(
-        (video_w // 2, SP_LG),
-        "HK0-AK3 // SUBSCRIBE",
-        font=label_font,
-        fill=INK_GRAY,
-        anchor="mt",
-    )
+    text_w = video_w - 2 * _WIDE_X
+    message = fit_block(draw, closing_text, max_width=text_w, max_height=290, max_lines=2)
+    draw_block(canvas, message, (_WIDE_X, 170), PAPER_BLACK, seed=printing)
 
-    # --- Closing message ---
-    closing_font = display_font(108)
-    closing_lines = wrap_text(draw, closing_text, closing_font, video_w - 4 * SP_XL)
-    msg_top = 200
-    for line in closing_lines[:2]:
-        draw.text((video_w // 2, msg_top), line, font=closing_font, fill=AGED_CREAM, anchor="mt")
-        msg_top += 120
-
-    follow_font = body_font(34, bold=True)
-    draw.text(
-        (video_w // 2, msg_top + SP_MD),
-        "Follow @hakkoakkei for more Tokyo live houses",
-        font=follow_font,
-        fill=FLYER_RED,
-        anchor="mt",
-    )
-
-    # --- QR card ---
     card_size = 360
     card_x = (video_w - card_size) // 2
     card_y = video_h - card_size - SP_XL
-    canvas_rgba = canvas.convert("RGBA")
-    panel = Image.new("RGBA", (card_size, card_size), AGED_CREAM_PANEL)
-    canvas_rgba.alpha_composite(panel, (card_x, card_y))
-    canvas = canvas_rgba.convert("RGB")
-    draw = ImageDraw.Draw(canvas)
+    qr_img = build_qr_code(channel_url, qr_size_in_card(card_size))
+    paste_qr_card(canvas, qr_img, (card_x, card_y), card_size, "YOUTUBE CHANNEL")
 
-    qr_inner = card_size - 2 * SP_MD - 36
-    qr_img = build_qr_code(channel_url, qr_inner)
-    canvas.paste(qr_img, (card_x + (card_size - qr_inner) // 2, card_y + SP_MD))
-
-    qr_label_font = body_font(22, bold=True)
-    draw.text(
-        (card_x + card_size // 2, card_y + card_size - SP_MD),
-        "YOUTUBE CHANNEL",
-        font=qr_label_font,
-        fill=PAPER_BLACK,
-        anchor="mb",
+    side_w = card_x - _WIDE_X - SP_LG
+    draw_text(
+        draw,
+        (_WIDE_X, sheet_h + SP_LG),
+        "Follow @hakkoakkei for more Tokyo live houses",
+        label_font,
+        size=64,
+        min_size=40,
+        max_width=side_w,
+        max_lines=2,
+        fill=AGED_CREAM,
     )
-
-    # Music credit (small, low-key)
-    credit_font = body_font(18)
-    draw.text(
-        (video_w // 2, card_y - SP_SM),
+    draw_text(
+        draw,
+        (card_x + card_size + SP_LG, sheet_h + SP_LG),
         "Music: Get in the Groove — Psychedelic Grunge Instrumental — nickpanek",
-        font=credit_font,
-        fill=INK_GRAY,
-        anchor="mb",
+        label_font,
+        size=32,
+        min_size=28,
+        max_width=side_w,
+        max_lines=3,
+        fill=ASH,
     )
-
     return canvas
 
 
@@ -933,337 +967,172 @@ def download_performer_song_audio(song: PerformerSong, *, force: bool = False) -
     return None
 
 
-def _crop_to_square(img: Image.Image) -> Image.Image:
-    """Center-crop an image to a square."""
-    w, h = img.size
-    side = min(w, h)
-    left = (w - side) // 2
-    top = (h - side) // 2
-    return img.crop((left, top, left + side, top + side))
-
-
-def _render_intro_row(
-    canvas: Image.Image,
-    draw: ImageDraw.ImageDraw,
-    row_y: int,
-    line_h: int,
-    thumb_size: int,
-    text_left: int,
-    pos: int,
-    name: str,
-    spotlight: bool,
-    image_path: Path | None,
-    venue_label: str | None,
-    date_label: str | None,
-    name_font_size: int,
-    meta_font_size: int,
-) -> None:
-    """Render one performer row on the intro slide (thumbnail + name + venue/date)."""
-    thumb_y = row_y + SP_MD
-    if image_path and image_path.exists():
-        try:
-            thumb_img = Image.open(image_path).convert("RGB")
-            thumb_img = _crop_to_square(thumb_img).resize((thumb_size, thumb_size), Image.LANCZOS)
-            canvas.paste(thumb_img, (SP_LG, thumb_y))
-        except Exception:  # noqa: BLE001
-            _draw_thumb_placeholder(draw, SP_LG, thumb_y, thumb_size, pos)
-    else:
-        _draw_thumb_placeholder(draw, SP_LG, thumb_y, thumb_size, pos)
-
-    name_display = name + (" ★" if spotlight else "")
-    name_y = row_y + int(line_h * 0.30)
-    max_w = canvas.width - text_left - SP_LG
-    # All rows share one size. Only a name that is too long for the smallest one ends with an ellipsis.
-    name_font, name_lines = fit_text(
-        draw, name_display, display_font, size=name_font_size, min_size=name_font_size, max_width=max_w
-    )
-    draw.text((text_left, name_y), name_lines[0], font=name_font, fill=AGED_CREAM, anchor="lm")
-
-    if venue_label or date_label:
-        meta_parts = [f"@{venue_label}"] if venue_label else []
-        if date_label:
-            meta_parts.append(date_label)
-        meta_y = row_y + int(line_h * 0.65)
-        meta_font, meta_lines = fit_text(
-            draw, "  ".join(meta_parts), body_font, size=meta_font_size, min_size=20, max_width=max_w
-        )
-        draw.text((text_left, meta_y), meta_lines[0], font=meta_font, fill=INK_GRAY, anchor="lm")
-
-
 def render_shorts_intro_slide(
     title_label: str,
     lineup: list[tuple[int, str, bool, Path | None, str | None, str | None]],
+    *,
+    printing: int = 0,
 ) -> Image.Image:
     """Render the opening slide of a YouTube Shorts playlist video (9:16, 1080×1920).
 
-    Layout:
-      - Top stack: editorial label + display-serif title
-      - Stacked lineup rows: thumbnail | name (auto-fit) / @venue date (smaller)
-      - Spotlighted performers get a small ★ marker
-      - Corner wordmark bottom-left
+    A vermilion sheet with the period, and the lineup below: number | name over
+    "@venue date" | photo if there is one. Spotlighted performers get a ★.
 
     lineup tuples: (position, name, spotlight, image_path, venue_label, date_label)
     """
     canvas = brand_wash_canvas(VIDEO_SHORTS)
-    draw = ImageDraw.Draw(canvas)
     video_w, video_h = VIDEO_SHORTS
+    sheet_bottom = 740
+    paste_sheet(canvas, (0, 0, video_w, sheet_bottom), FLYER_RED, torn="bottom", seed=3)
+    _print_crowd(canvas, (0, 440, video_w, sheet_bottom - SP_LG))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((SP_LG, 262), "HK0-AK3 // TOKYO LIVE HOUSES", font=label_font(44), fill=PAPER_BLACK, anchor="ls")
+    title = fit_block(draw, title_label, max_width=_SHORTS_TEXT_W, max_height=230, max_lines=2)
+    draw_block(canvas, title, (SP_LG, 300), PAPER_BLACK, seed=printing)
 
-    label_font = body_font(28, bold=True)
-    draw.text((SP_LG, SP_LG), "HK0-AK3 // TOKYO LIVE HOUSES", font=label_font, fill=INK_GRAY)
-
-    title_font = display_font(96)
-    title_y = SP_LG + 48
-    draw.text((SP_LG, title_y), title_label, font=title_font, fill=AGED_CREAM)
-
-    list_top = 280
-    list_bottom = video_h - 180
-    list_h = list_bottom - list_top
-    entries = lineup[:SHORTS_MAX_PERFORMERS]
-    if not entries:
-        draw_corner_wordmark(draw, (SP_LG, video_h - SP_LG), anchor="lb", color=INK_GRAY, size=20)
-        return canvas
-
-    line_h = max(180, list_h // len(entries))
-    thumb_size = line_h - SP_MD * 2
-    text_left = SP_LG + thumb_size + SP_MD
-    meta_font_size = max(24, min(int(line_h * 0.18), 36))
-    max_name_w = video_w - text_left - SP_LG
-
-    name_font_size = min(int(line_h * 0.38), 96)
-    while name_font_size > SHORTS_MIN_NAME_FONT_SIZE:
-        _candidate = display_font(name_font_size)
-        if all(len(wrap_text(draw, n + (" ★" if s else ""), _candidate, max_name_w)) == 1 for _, n, s, *_ in entries):
-            break
-        name_font_size -= 4
-
-    for i, (pos, name, spotlight, image_path, venue_label, date_label) in enumerate(entries):
-        _render_intro_row(
-            canvas,
-            draw,
-            row_y=list_top + i * line_h,
-            line_h=line_h,
-            thumb_size=thumb_size,
-            text_left=text_left,
-            pos=pos,
-            name=name,
-            spotlight=spotlight,
-            image_path=image_path,
-            venue_label=venue_label,
-            date_label=date_label,
-            name_font_size=name_font_size,
-            meta_font_size=meta_font_size,
+    rows = [
+        (
+            pos,
+            name + (" ★" if spotlight else ""),
+            image_path,
+            "  ".join([*([f"@{venue_label}"] if venue_label else []), *([date_label] if date_label else [])]),
         )
-
-    draw_corner_wordmark(draw, (SP_LG, video_h - SP_LG), anchor="lb", color=INK_GRAY, size=20)
+        for pos, name, spotlight, image_path, venue_label, date_label in lineup[:SHORTS_MAX_PERFORMERS]
+    ]
+    if rows:
+        list_top, list_bottom = sheet_bottom + SP_MD, 1580 if len(rows) <= 8 else 1780  # noqa: PLR2004
+        row_h = min((list_bottom - list_top) // len(rows), 300)
+        box = (SP_LG, list_top, video_w - SP_LG, list_bottom)
+        _draw_lineup_rows(canvas, rows, box, row_h=row_h, max_name_size=130)
+    draw_corner_wordmark(draw, (SP_LG, video_h - SP_LG), anchor="lb")
     return canvas
 
 
-def _draw_thumb_placeholder(draw: ImageDraw.ImageDraw, x: int, y: int, size: int, pos: int) -> None:
-    """Draw a numbered placeholder box when no performer image is available."""
-    draw.rectangle((x, y, x + size, y + size), outline=INK_GRAY, width=2)
-    num_font = display_font(min(size // 2, 80))
-    draw.text((x + size // 2, y + size // 2), f"{pos:02d}", font=num_font, fill=FLYER_RED, anchor="mm")
-
-
-def render_shorts_performer_slide(  # noqa: PLR0913, PLR0915
+def render_shorts_performer_slide(
     position: int,
     performer: Performer,
     song_title: str,
     venue_name: str | None,
     performance_date: dt.date | None,
     artist_url: str | None,
+    *,
+    printing: int = 0,
 ) -> Image.Image:
-    """Render a single performer slide for a Shorts playlist video.
+    """Render a single performer slide for a Shorts playlist video (1080×1920).
 
-    Layout (1080×1920):
-      - Top ~45%: performer photo (full-bleed, scale-to-fill) or brand bg fallback
-      - Torn-paper edge between photo and caption panel
-      - Caption panel: oversized vermillion position numeral straddling the seam
-      - Performer name + romaji subtitle
-      - Song section: large centered "♪ {song}" overlay
-      - Venue + date metadata
-      - QR card at the center of the frame (artist link only), caption text below it
-      - Corner wordmark
+    The number and the QR card of the artist sit at the center of the frame, at the foot
+    of a sheet. Without a photo, the sheet is cream and the name fills it. With one, the
+    photo is the sheet and the name goes below it. Date, venue and song follow.
     """
+    canvas = brand_wash_canvas(VIDEO_SHORTS)
     video_w, video_h = VIDEO_SHORTS
-    photo_h = int(video_h * 0.45)
-
-    # --- Photo region (top 45%) ---
-    source_img = _load_performer_image(performer)
-    canvas = Image.new("RGB", VIDEO_SHORTS, PAPER_BLACK)
-    if source_img is not None:
-        photo = scale_to_fill(source_img, (video_w, photo_h))
-    else:
-        bg = load_brand_background((video_w, photo_h))
-        photo = bg if bg is not None else Image.new("RGB", (video_w, photo_h), PAPER_BLACK)
-    canvas.paste(photo, (0, 0))
-
-    # --- Caption panel (bottom 55%) ---
-    panel = Image.new("RGB", (video_w, video_h - photo_h), PAPER_BLACK)
-    canvas.paste(panel, (0, photo_h))
-
-    # --- Torn edge between photo and caption panel ---
-    draw = ImageDraw.Draw(canvas)
-    draw_torn_edge(draw, photo_h, video_w, PAPER_BLACK, amplitude=8, segments=70, seed=position * 7 + 3)
-
-    # Apply paper grain over the whole composition
-    canvas = apply_paper_grain(canvas)
-    draw = ImageDraw.Draw(canvas)
-
-    # --- Oversized position numeral straddling the seam ---
-    numeral_font = display_font(220)
-    draw.text((SP_LG, photo_h + 6), f"{position:02d}", font=numeral_font, fill=FLYER_RED, anchor="lm")
-
-    # Label in top-left corner of photo
-    label_font = body_font(26, bold=True)
-    draw.text((SP_LG, SP_LG), "PERFORMER // NOW PLAYING", font=label_font, fill=AGED_CREAM)
-
-    text_left = SP_LG + 200
-    text_max_w = video_w - text_left - SP_LG
-    cursor_y = photo_h + SP_LG
-
+    seed = position * 10 + printing
+    sheet = (0, _SHORTS_SHEET_TOP, video_w, _SHORTS_SHEET_BOTTOM)
     card_size = 380
-    card_y = (video_h - card_size) // 2
-    if artist_url:
-        cursor_y = card_y + card_size + SP_MD
+    card_x, card_y = (video_w - card_size) // 2, (video_h - card_size) // 2
 
-    name_font, name_lines = fit_text(
-        draw, performer.name, display_font, size=96, min_size=44, max_width=text_max_w, max_lines=2
+    photo = _load_performer_image(performer)
+    if photo:
+        paper = scale_to_fill(photo, (video_w, sheet[3] - sheet[1]), focus_y=PHOTO_FOCUS_Y)
+        paste_sheet(canvas, sheet, paper, torn="top bottom", seed=position)
+        # The number gets its own scrap of paper beside the QR card.
+        paste_sheet(
+            canvas, (0, card_y, card_x + SP_XS, card_y + card_size), AGED_CREAM, torn="top bottom", seed=position
+        )
+    else:
+        paste_sheet(canvas, sheet, AGED_CREAM, torn="top bottom", seed=position)
+    draw = ImageDraw.Draw(canvas)
+
+    # Above the photo, so that no face is covered
+    label_y, label_color = (160, AGED_CREAM) if photo else (270, PAPER_BLACK)
+    draw.text((SP_LG, label_y), "PERFORMER // NOW PLAYING", font=label_font(44), fill=label_color, anchor="ls")
+    draw.text(
+        (SP_LG - 8, card_y + card_size // 2), f"{position:02d}", font=label_font(305), fill=FLYER_RED, anchor="lm"
     )
-    for line in name_lines:
-        draw.text((text_left, cursor_y), line, font=name_font, fill=AGED_CREAM, anchor="lt")
-        cursor_y += 104
-
-    if performer.name_romaji and performer.name_romaji.lower() != performer.name.lower():
-        romaji_font, romaji_lines = fit_text(
-            draw, performer.name_romaji, body_font, size=36, min_size=20, max_width=text_max_w
-        )
-        draw.text((text_left, cursor_y), romaji_lines[0], font=romaji_font, fill=INK_GRAY, anchor="lt")
-        cursor_y += 48
-
-    if song_title:
-        song_text = f"♪ {song_title}"
-        song_wrap_w = video_w - SP_LG * 2
-        song_font, song_lines = fit_text(
-            draw, song_text, display_font, size=72, min_size=40, max_width=song_wrap_w, max_lines=2
-        )
-        cursor_y += SP_SM
-        for line in song_lines:
-            draw.text((video_w // 2, cursor_y), line, font=song_font, fill=AGED_CREAM, anchor="mt")
-            cursor_y += 82
-        cursor_y += SP_SM
-
-    if performance_date:
-        date_font = body_font(32, bold=True)
-        draw.text(
-            (text_left, cursor_y + SP_MD),
-            performance_date.strftime("%a %b %d, %Y").upper(),
-            font=date_font,
-            fill=FLYER_RED,
-            anchor="lt",
-        )
-        cursor_y += SP_MD + 42
-
-    if venue_name:
-        venue_font, venue_lines = fit_text(
-            draw, venue_name, bold_body_font, size=32, min_size=22, max_width=text_max_w, max_lines=2
-        )
-        for line in venue_lines:
-            draw.text((text_left, cursor_y), line, font=venue_font, fill=AGED_CREAM, anchor="lt")
-            cursor_y += 42
-
     if artist_url:
-        card_x = (video_w - card_size) // 2
-        canvas_rgba = canvas.convert("RGBA")
-        panel = Image.new("RGBA", (card_size, card_size), AGED_CREAM_PANEL)
-        canvas_rgba.alpha_composite(panel, (card_x, card_y))
-        canvas = canvas_rgba.convert("RGB")
-        draw = ImageDraw.Draw(canvas)
+        qr_img = build_qr_code(artist_url, qr_size_in_card(card_size))
+        paste_qr_card(canvas, qr_img, (card_x, card_y), card_size, "ARTIST")
 
-        inner = card_size - 2 * SP_MD - 36
-        qr_img = build_qr_code(artist_url, inner)
-        canvas.paste(qr_img, (card_x + (card_size - inner) // 2, card_y + SP_MD))
-
-        qr_label_font = body_font(22, bold=True)
-        draw.text(
-            (card_x + card_size // 2, card_y + card_size - SP_MD),
-            "ARTIST",
-            font=qr_label_font,
-            fill=PAPER_BLACK,
-            anchor="mb",
+    # --- Name and romaji: above the QR card on the sheet, or below the photo ---
+    romaji = performer.name_romaji
+    has_romaji = romaji and romaji.lower() != performer.name.lower()
+    y = _SHORTS_SHEET_BOTTOM + SP_LG
+    name_top, name_h = (y, 190) if photo else (310, card_y - 310 - SP_LG - (56 if has_romaji else 0))
+    block = fit_block(draw, performer.name, max_width=_SHORTS_TEXT_W, max_height=name_h, min_size=44)
+    draw_block(canvas, block, (SP_LG, name_top), AGED_CREAM if photo else PAPER_BLACK, seed=seed)
+    romaji_y = name_top + block.height + SP_MD
+    if has_romaji:
+        romaji_y = draw_text(
+            draw,
+            (SP_LG, romaji_y),
+            romaji,
+            label_font,
+            size=48,
+            min_size=30,
+            max_width=_SHORTS_TEXT_W,
+            fill=ASH if photo else INK_GRAY,
         )
+    if photo:
+        y = romaji_y + SP_SM
 
-    draw_corner_wordmark(draw, (SP_LG, video_h - SP_LG), anchor="lb", color=INK_GRAY, size=20)
+    # --- Date, venue and song on the dark wall ---
+    if performance_date:
+        date_font = label_font(80 if photo else 120)
+        text = performance_date.strftime("%a %b %d, %Y").upper()
+        draw.text((SP_LG, y), text, font=date_font, fill=FLYER_RED, anchor="lt")
+        y += (56 if photo else 84) + SP_MD
+    if venue_name:
+        y = draw_text(
+            draw,
+            (SP_LG, y),
+            venue_name,
+            label_font_for(venue_name),
+            size=56 if photo else 72,
+            min_size=36,
+            max_width=_SHORTS_TEXT_W,
+            max_lines=1 if photo else 2,
+            fill=AGED_CREAM,
+        )
+    if song_title:
+        draw_text(
+            draw,
+            (SP_LG, y + SP_SM),
+            f"♪ {song_title}",
+            display_font,
+            size=44,
+            min_size=36,
+            max_width=_SHORTS_TEXT_W,
+            max_lines=2,
+            fill=AGED_CREAM,
+        )
+    draw_corner_wordmark(draw, (SP_LG, video_h - SP_LG), anchor="lb")
     return canvas
 
 
-def render_shorts_closing_slide(closing_text: str, channel_url: str) -> Image.Image:
-    """Render the closing slide of a Shorts playlist video.
+def render_shorts_closing_slide(closing_text: str, channel_url: str, *, printing: int = 0) -> Image.Image:
+    """Render the closing slide of a Shorts playlist video (1080×1920).
 
-    Layout (1080×1920): centered display-serif message stacked above a cream
-    QR card linking the YouTube channel at the center of the frame.
+    A vermilion sheet with the closing message and, at the center of the frame, the QR
+    card of the YouTube channel.
     """
     canvas = brand_wash_canvas(VIDEO_SHORTS)
-    draw = ImageDraw.Draw(canvas)
     video_w, video_h = VIDEO_SHORTS
-
-    label_font = body_font(28, bold=True)
-    draw.text((video_w // 2, SP_LG), "HK0-AK3 // SUBSCRIBE", font=label_font, fill=INK_GRAY, anchor="mt")
-
-    # Thick rule divider (DIY flyer aesthetic)
-    draw.rectangle([(SP_LG, SP_LG + 48), (video_w - SP_LG, SP_LG + 51)], fill=FLYER_RED)
-
-    closing_font = display_font(120)
-    closing_lines = wrap_text(draw, closing_text, closing_font, video_w - 2 * SP_LG)
-    msg_top = 300
-    for line in closing_lines[:3]:
-        draw.text((video_w // 2, msg_top), line, font=closing_font, fill=AGED_CREAM, anchor="mt")
-        msg_top += 138
-
-    # Thin rule before CTA block
-    draw.rectangle([(SP_LG, msg_top + SP_SM), (video_w - SP_LG, msg_top + SP_SM + 1)], fill=INK_GRAY)
-
-    follow_font = body_font(36, bold=True)
-    draw.text(
-        (video_w // 2, msg_top + SP_MD + SP_SM),
-        "Follow @hakkoakkei",
-        font=follow_font,
-        fill=FLYER_RED,
-        anchor="mt",
-    )
-
-    hashtag_font = body_font(24, bold=True)
-    draw.text(
-        (video_w // 2, msg_top + SP_MD + SP_SM + 52),
-        "#HAKKOAKKEI  #TOKYOLIVEHOUSES",
-        font=hashtag_font,
-        fill=INK_GRAY,
-        anchor="mt",
-    )
-
     card_size = 460
-    card_x = (video_w - card_size) // 2
-    cta_bottom = msg_top + SP_MD + SP_SM + 80
-    card_y = max((video_h - card_size) // 2, cta_bottom + SP_MD)
-    canvas_rgba = canvas.convert("RGBA")
-    panel = Image.new("RGBA", (card_size, card_size), AGED_CREAM_PANEL)
-    canvas_rgba.alpha_composite(panel, (card_x, card_y))
-    canvas = canvas_rgba.convert("RGB")
+    card_y = (video_h - card_size) // 2
+    paste_sheet(canvas, (0, 0, video_w, card_y + card_size + SP_XL), FLYER_RED, torn="bottom", seed=4)
     draw = ImageDraw.Draw(canvas)
+    draw.text((SP_LG, 262), "HK0-AK3 // SUBSCRIBE", font=label_font(44), fill=PAPER_BLACK, anchor="ls")
 
-    qr_inner = card_size - 2 * SP_MD - 36
-    qr_img = build_qr_code(channel_url, qr_inner)
-    canvas.paste(qr_img, (card_x + (card_size - qr_inner) // 2, card_y + SP_MD))
+    message = fit_block(draw, closing_text, max_width=_SHORTS_TEXT_W, max_height=card_y - 310 - SP_LG)
+    draw_block(canvas, message, (SP_LG, 310), PAPER_BLACK, seed=printing)
 
-    qr_label_font = body_font(22, bold=True)
-    draw.text(
-        (card_x + card_size // 2, card_y + card_size - SP_MD),
-        "YOUTUBE CHANNEL",
-        font=qr_label_font,
-        fill=PAPER_BLACK,
-        anchor="mb",
-    )
+    qr_img = build_qr_code(channel_url, qr_size_in_card(card_size))
+    paste_qr_card(canvas, qr_img, ((video_w - card_size) // 2, card_y), card_size, "YOUTUBE CHANNEL")
 
+    y = card_y + card_size + SP_XL + SP_LG
+    draw.text((SP_LG, y), "Follow @hakkoakkei", font=label_font(110), fill=AGED_CREAM, anchor="lt")
+    draw.text((SP_LG, y + 120), "#HAKKOAKKEI  #TOKYOLIVEHOUSES", font=label_font(48), fill=ASH, anchor="lt")
+    draw_corner_wordmark(draw, (SP_LG, video_h - SP_LG), anchor="lb")
     return canvas
 
 
@@ -1292,7 +1161,7 @@ def _generate_playlist_video(  # noqa: C901, PLR0915, PLR0912
     logger.info(f"Created temp directory: {temp_dir}")
 
     slide_duration = 8  # seconds per slide
-    slides: list[Path] = []
+    slides: list[list[Path]] = []
 
     entry_set = getattr(playlist, entry_set_name).select_related("song__performer")
 
@@ -1303,13 +1172,8 @@ def _generate_playlist_video(  # noqa: C901, PLR0915, PLR0912
         performer = entry.song.performer
         intro_lineup.append((entry.position, performer.name, entry.is_spotlight))
 
-    intro_slide = render_video_intro_slide(
-        title_label=title_label,
-        lineup=intro_lineup,
-    )
-    intro_path = temp_dir / "slide_intro.png"
-    intro_slide.save(intro_path)
-    slides.append(intro_path)
+    render_intro = functools.partial(render_video_intro_slide, title_label=title_label, lineup=intro_lineup)
+    slides.append(_save_printings(render_intro, temp_dir / "slide_intro.png"))
 
     # 2. Performer slides
     entries = list(entry_set.order_by("position"))
@@ -1336,7 +1200,8 @@ def _generate_playlist_video(  # noqa: C901, PLR0915, PLR0912
         venue_name = performance.live_house.name if performance else None
         perf_date = performance.performance_date if performance else None
 
-        performer_slide = render_video_performer_slide(
+        render_performer = functools.partial(
+            render_video_performer_slide,
             position=entry.position,
             performer=performer,
             song_title=entry.song.title or "",
@@ -1345,19 +1210,16 @@ def _generate_playlist_video(  # noqa: C901, PLR0915, PLR0912
             artist_url=artist_url,
             venue_url=venue_url,
         )
-        performer_path = temp_dir / f"slide_performer_{entry.position:02d}.png"
-        performer_slide.save(performer_path)
-        slides.append(performer_path)
+        slides.append(_save_printings(render_performer, temp_dir / f"slide_performer_{entry.position:02d}.png"))
 
     # 3. Closing slide
     logger.info("Creating closing slide...")
-    closing_slide = render_video_closing_slide(
+    render_closing = functools.partial(
+        render_video_closing_slide,
         closing_text=closing_text,
         channel_url="https://www.youtube.com/@hakkoakkei",
     )
-    closing_path = temp_dir / "slide_closing.png"
-    closing_slide.save(closing_path)
-    slides.append(closing_path)
+    slides.append(_save_printings(render_closing, temp_dir / "slide_closing.png"))
 
     # Parse introduction into sections (intro + performers + closing)
     expected_sections = 1 + entry_set.count() + 1
@@ -1450,38 +1312,23 @@ def _generate_playlist_video(  # noqa: C901, PLR0915, PLR0912
     logger.info("Creating video from slides...")
     video_clips = []
 
-    if use_sectioned_audio and len(audio_files) == len(slides):
-        for idx, (slide_path, section_audio_path, duration) in enumerate(
-            zip(slides, audio_files, slide_durations, strict=False)
-        ):
-            clip = ImageClip(str(slide_path)).with_duration(duration)
-
+    has_slide_audio = use_sectioned_audio and len(audio_files) == len(slides)
+    for idx, printings in enumerate(slides):
+        previous = slides[idx - 1][0] if idx else None
+        clip = _slide_clip(printings, slide_durations[idx] if has_slide_audio else slide_duration, previous)
+        if has_slide_audio:
             try:
-                audio_clip = AudioFileClip(str(section_audio_path))
-                clip = clip.with_audio(audio_clip)
+                clip = clip.with_audio(AudioFileClip(str(audio_files[idx])))
             except Exception:  # noqa: BLE001
                 logger.exception(f"Failed to add audio to slide {idx}")
+        video_clips.append(clip)
 
-            video_clips.append(clip)
+        if idx < len(slides) - 1:
+            # A short pause between the voices of two slides
+            video_clips.append(ImageClip(str(printings[0])).with_duration(SLIDE_PAUSE_SECONDS))
+    logger.info(f"Created {len(video_clips)} video clips")
 
-            if idx < len(slides) - 1:
-                glitch_clip = create_glitch_transition(slide_path, duration=0.1)
-                video_clips.append(glitch_clip)
-
-        logger.info(f"Created {len(video_clips)} video clips with individual audio tracks and glitch transitions")
-
-    else:
-        for idx, slide_path in enumerate(slides):
-            clip = ImageClip(str(slide_path)).with_duration(slide_duration)
-            video_clips.append(clip)
-
-            if idx < len(slides) - 1:
-                glitch_clip = create_glitch_transition(slide_path, duration=0.1)
-                video_clips.append(glitch_clip)
-
-        logger.info(f"Created {len(video_clips)} video clips with fixed duration and glitch transitions")
-
-    final_video = concatenate_videoclips(video_clips, method="compose")
+    final_video = concatenate_videoclips(video_clips, method="chain")
 
     if not use_sectioned_audio and audio_files:
         try:
@@ -1615,7 +1462,7 @@ def _generate_playlist_video_shorts(  # noqa: PLR0913, PLR0915, C901, PLR0912
     if len(all_entries) > cap:
         logger.info(f"Shorts: capping performer slides at {cap} of {len(all_entries)} to fit 70s budget")
 
-    slides: list[tuple[Path, float]] = []
+    slides: list[tuple[list[Path], float]] = []
 
     # Pre-fetch performance data for all entries (needed for both intro and performer slides)
     entry_performances: dict[int, tuple[str | None, dt.date | None]] = {}
@@ -1647,14 +1494,12 @@ def _generate_playlist_video_shorts(  # noqa: PLR0913, PLR0915, C901, PLR0912
         date_label = f"{_ordinal_day(perf_date.day)} {perf_date.strftime('%b')}" if perf_date else None
         intro_lineup.append((entry.position, performer.name, entry.is_spotlight, image_path, venue_name, date_label))
 
-    intro_slide = render_shorts_intro_slide(title_label=title_label, lineup=intro_lineup)
-    intro_path = temp_dir / "shorts_intro.png"
-    intro_slide.save(intro_path)
-    slides.append((intro_path, SHORTS_INTRO_DURATION))
+    render_intro = functools.partial(render_shorts_intro_slide, title_label=title_label, lineup=intro_lineup)
+    slides.append((_save_printings(render_intro, temp_dir / "shorts_intro.png"), SHORTS_INTRO_DURATION))
 
-    # 2. Performer slides — collect (path, duration, song, voiceover) so we can build per-performer audio
+    # 2. Performer slides — collect (duration, song, voiceover) so we can build per-performer audio
     logger.info(f"Creating {len(entries)} shorts performer slides...")
-    performer_entries: list[tuple[Path, float, PerformerSong | None, str]] = []
+    performer_entries: list[tuple[float, PerformerSong | None, str]] = []
     for entry in entries:
         performer = entry.song.performer
         venue_name, perf_date = entry_performances[entry.position]
@@ -1669,7 +1514,8 @@ def _generate_playlist_video_shorts(  # noqa: PLR0913, PLR0915, C901, PLR0912
         else:
             voiceover_text = performer.name
 
-        performer_slide = render_shorts_performer_slide(
+        render_performer = functools.partial(
+            render_shorts_performer_slide,
             position=entry.position,
             performer=performer,
             song_title=entry.song.title or "",
@@ -1677,21 +1523,19 @@ def _generate_playlist_video_shorts(  # noqa: PLR0913, PLR0915, C901, PLR0912
             performance_date=perf_date,
             artist_url=artist_url,
         )
-        performer_path = temp_dir / f"shorts_performer_{entry.position:02d}.png"
-        performer_slide.save(performer_path)
-        slides.append((performer_path, SHORTS_PERFORMER_DURATION))
-        performer_entries.append((performer_path, SHORTS_PERFORMER_DURATION, entry.song, voiceover_text))
+        printings = _save_printings(render_performer, temp_dir / f"shorts_performer_{entry.position:02d}.png")
+        slides.append((printings, SHORTS_PERFORMER_DURATION))
+        performer_entries.append((SHORTS_PERFORMER_DURATION, entry.song, voiceover_text))
 
     # 3. Closing slide (omitted for formats that don't need it, e.g. Instagram Stories)
     if include_closing:
         logger.info("Creating shorts closing slide...")
-        closing_slide = render_shorts_closing_slide(
+        render_closing = functools.partial(
+            render_shorts_closing_slide,
             closing_text=closing_text,
             channel_url="https://www.youtube.com/@hakkoakkei",
         )
-        closing_path = temp_dir / "shorts_closing.png"
-        closing_slide.save(closing_path)
-        slides.append((closing_path, SHORTS_CLOSING_DURATION))
+        slides.append((_save_printings(render_closing, temp_dir / "shorts_closing.png"), SHORTS_CLOSING_DURATION))
 
     # Generate TTS voice-over audio files
     async def _gen_tts(text: str, path: Path) -> None:
@@ -1708,7 +1552,7 @@ def _generate_playlist_video_shorts(  # noqa: PLR0913, PLR0915, C901, PLR0912
             intro_tts_path = None
 
     performer_tts_paths: list[Path | None] = []
-    for idx, (_slide_path, _duration, _song, voiceover_text) in enumerate(performer_entries):
+    for idx, (_duration, _song, voiceover_text) in enumerate(performer_entries):
         tts_path = temp_dir / f"shorts_performer_tts_{idx:02d}.mp3"
         try:
             asyncio.run(_gen_tts(voiceover_text, tts_path))
@@ -1720,16 +1564,19 @@ def _generate_playlist_video_shorts(  # noqa: PLR0913, PLR0915, C901, PLR0912
 
     # Load every song before rendering so a band without music aborts the video.
     performer_audio: list[AudioFileClip] = []
-    for _slide_path, _duration, song, _voiceover in performer_entries:
+    for _duration, song, _voiceover in performer_entries:
         song_path = download_performer_song_audio(song)
         if not song_path:
             msg = f"No audio for {song.performer.name} (song id={song.id}, {song.youtube_url})"
             raise RuntimeError(msg)
         performer_audio.append(AudioFileClip(str(song_path)))
 
-    # Compose video clips (hard cuts, vertical canvas already baked into the PNGs)
-    video_clips = [ImageClip(str(path)).with_duration(duration) for path, duration in slides]
-    final_video = concatenate_videoclips(video_clips, method="compose")
+    # Compose video clips (vertical canvas already baked into the PNGs)
+    video_clips = [
+        _slide_clip(printings, duration, slides[idx - 1][0][0] if idx else None)
+        for idx, (printings, duration) in enumerate(slides)
+    ]
+    final_video = concatenate_videoclips(video_clips, method="chain")
 
     # Build audio: background/song music mixed with TTS voice-over per slide.
     background_music_path = (
@@ -1763,7 +1610,7 @@ def _generate_playlist_video_shorts(  # noqa: PLR0913, PLR0915, C901, PLR0912
 
         # Performer slides: song at reduced volume + voice-over on top
         performer_offset = SHORTS_INTRO_DURATION
-        for idx, (_slide_path, slide_duration, song, _voiceover) in enumerate(performer_entries):
+        for idx, (slide_duration, song, _voiceover) in enumerate(performer_entries):
             perf_audio = _loop_to_duration(performer_audio[idx], slide_duration)
             perf_audio = perf_audio.with_effects(
                 [
