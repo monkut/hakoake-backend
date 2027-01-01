@@ -84,6 +84,9 @@ logger = logging.getLogger(__name__)
 
 
 APP_TEMPLATE_DIR = Path(__file__).parent / "templates"
+# The YouTube channel and the Instagram account have the same name.
+ACCOUNT_HANDLE = "@hk0ak3"
+YOUTUBE_CHANNEL_URL = f"https://www.youtube.com/{ACCOUNT_HANDLE}"
 
 
 # Robotic voice presets for TTS
@@ -888,7 +891,7 @@ def render_video_closing_slide(closing_text: str, channel_url: str, *, printing:
     draw_text(
         draw,
         (_WIDE_X, sheet_h + SP_LG),
-        "Follow @hakkoakkei for more Tokyo live houses",
+        f"Follow {ACCOUNT_HANDLE} for more Tokyo live houses",
         label_font,
         size=64,
         min_size=40,
@@ -1130,7 +1133,7 @@ def render_shorts_closing_slide(closing_text: str, channel_url: str, *, printing
     paste_qr_card(canvas, qr_img, ((video_w - card_size) // 2, card_y), card_size, "YOUTUBE CHANNEL")
 
     y = card_y + card_size + SP_XL + SP_LG
-    draw.text((SP_LG, y), "Follow @hakkoakkei", font=label_font(110), fill=AGED_CREAM, anchor="lt")
+    draw.text((SP_LG, y), f"Follow {ACCOUNT_HANDLE}", font=label_font(110), fill=AGED_CREAM, anchor="lt")
     draw.text((SP_LG, y + 120), "#HAKKOAKKEI  #TOKYOLIVEHOUSES", font=label_font(48), fill=ASH, anchor="lt")
     draw_corner_wordmark(draw, (SP_LG, video_h - SP_LG), anchor="lb")
     return canvas
@@ -1217,7 +1220,7 @@ def _generate_playlist_video(  # noqa: C901, PLR0915, PLR0912
     render_closing = functools.partial(
         render_video_closing_slide,
         closing_text=closing_text,
-        channel_url="https://www.youtube.com/@hakkoakkei",
+        channel_url=YOUTUBE_CHANNEL_URL,
     )
     slides.append(_save_printings(render_closing, temp_dir / "slide_closing.png"))
 
@@ -1533,7 +1536,7 @@ def _generate_playlist_video_shorts(  # noqa: PLR0913, PLR0915, C901, PLR0912
         render_closing = functools.partial(
             render_shorts_closing_slide,
             closing_text=closing_text,
-            channel_url="https://www.youtube.com/@hakkoakkei",
+            channel_url=YOUTUBE_CHANNEL_URL,
         )
         slides.append((_save_printings(render_closing, temp_dir / "shorts_closing.png"), SHORTS_CLOSING_DURATION))
 

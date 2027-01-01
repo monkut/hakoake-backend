@@ -58,7 +58,7 @@ Describe the selection criteria:
 - Mention the QR codes for more details
 - Invite viewers to see these artists live, like and subscribe to the artist's channel
 - Mention to KEEP listening to this playlist to hear song samples from the selected artists.
-- Include the channel link: @hakkoakkei
+- Include the channel link: @hk0ak3
 
 ### Constraints
 

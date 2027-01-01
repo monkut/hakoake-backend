@@ -32,6 +32,7 @@ from houses.functions import (
     SLIDE_PASTE_SECONDS,
     SLIDE_PRINTING_SECONDS,
     SLIDE_PRINTINGS,
+    YOUTUBE_CHANNEL_URL,
     _save_printings,
     _slide_clip,
     render_shorts_closing_slide,
@@ -131,16 +132,32 @@ class TestRenderVideoClosingSlide(TestCase):
     def test_closing_renders(self) -> None:
         img = render_video_closing_slide(
             closing_text="See you next month",
-            channel_url="https://www.youtube.com/@hakkoakkei",
+            channel_url=YOUTUBE_CHANNEL_URL,
         )
         self.assertEqual(img.size, VIDEO_SIZE)
 
     def test_closing_handles_long_text(self) -> None:
         img = render_video_closing_slide(
             closing_text="Thanks for tuning in to the April lineup, see you in May",
-            channel_url="https://www.youtube.com/@hakkoakkei",
+            channel_url=YOUTUBE_CHANNEL_URL,
         )
         self.assertEqual(img.size, VIDEO_SIZE)
+
+
+class TestClosingSlideAccount(TestCase):
+    """hakoake-backend#192: the closing slides named an account that does not exist."""
+
+    def test_name_and_qr_code_are_of_the_real_channel(self) -> None:
+        for render in (render_video_closing_slide, render_shorts_closing_slide):
+            with (
+                self.subTest(render=render.__name__),
+                patch.object(ImageDraw.ImageDraw, "text", autospec=True, side_effect=ImageDraw.ImageDraw.text) as text,
+            ):
+                img = render(closing_text="See you", channel_url=YOUTUBE_CHANNEL_URL)
+                written = " ".join(str(call.args[2]) for call in text.call_args_list)
+                self.assertIn("Follow @hk0ak3", written)
+                found = [code.text for code in zxingcpp.read_barcodes(np.asarray(img.convert("RGB")))]
+                self.assertEqual(found, ["https://www.youtube.com/@hk0ak3"])
 
 
 class TestRenderShortsIntroSlide(TestCase):
@@ -229,7 +246,7 @@ class TestRenderShortsClosingSlide(TestCase):
     def test_shorts_closing_renders(self) -> None:
         img = render_shorts_closing_slide(
             closing_text="See you next week",
-            channel_url="https://www.youtube.com/@hakkoakkei",
+            channel_url=YOUTUBE_CHANNEL_URL,
         )
         self.assertEqual(img.size, SHORTS_SIZE)
 
@@ -265,7 +282,6 @@ VENUE_URL = "https://www.lamama.net/schedule/"
 MIN_CONTRAST = 4.5
 MIN_CONTRAST_LARGE = 3  # WCAG 2, for large text: names, dates and numbers
 LARGE_TEXT_SIZE = 60
-CHANNEL_URL = "https://www.youtube.com/@hakkoakkei"
 
 
 def _photo(performer: object) -> Image.Image:  # noqa: ARG001
@@ -376,8 +392,8 @@ class TestTextStaysInsideTheSlide(TestCase):
         self._with_and_without_photo(_video_performer)
 
     def test_closing(self) -> None:
-        render_shorts_closing_slide("See You Next Month!", CHANNEL_URL)
-        render_video_closing_slide("See You Next Month!", CHANNEL_URL)
+        render_shorts_closing_slide("See You Next Month!", YOUTUBE_CHANNEL_URL)
+        render_video_closing_slide("See You Next Month!", YOUTUBE_CHANNEL_URL)
         self.assertEqual(self.outside, [])
 
     def test_carousel(self) -> None:
@@ -408,12 +424,12 @@ class TestQrCodesDecode(TestCase):
         self._assert_reads(_shorts_performer(), ARTIST_URL)
         with patch("houses.functions._load_performer_image", _photo):
             self._assert_reads(_shorts_performer(), ARTIST_URL)
-        self._assert_reads(render_shorts_closing_slide("See You Next Week!", CHANNEL_URL), CHANNEL_URL)
+        self._assert_reads(render_shorts_closing_slide("See You Next Week!", YOUTUBE_CHANNEL_URL), YOUTUBE_CHANNEL_URL)
 
     def test_wide_video(self) -> None:
         self._assert_reads(_video_performer(), ARTIST_URL, VENUE_URL)
         self._assert_reads(_video_performer(venue_url=None), ARTIST_URL)
-        self._assert_reads(render_video_closing_slide("See You Next Week!", CHANNEL_URL), CHANNEL_URL)
+        self._assert_reads(render_video_closing_slide("See You Next Week!", YOUTUBE_CHANNEL_URL), YOUTUBE_CHANNEL_URL)
 
     def test_instagram(self) -> None:
         self._assert_reads(_combined("町田魔子"), VENUE_URL)
